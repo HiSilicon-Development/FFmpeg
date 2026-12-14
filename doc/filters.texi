@@ -16043,6 +16043,29 @@ The command accepts the same syntax of the corresponding option.
 If the specified expression is not valid, it is kept at its current
 value.
 
+@section hivxedei
+
+Deinterlace woven NV12 DRM PRIME frames from the HiSilicon CV200 V4L2
+Request decoder. Progressive frames pass through; interlaced frames
+yield one output at each field timestamp without mapping pixels in
+FFmpeg. Set @option{mcdi} to 1 for motion compensation on a matching
+kernel. The motion path requires progressive output up to
+@code{1920x1088}, with input width and height divisible by four. It uses
+the next woven frame as lookahead and extends the current weave when
+the next frame is unavailable or has incompatible field order.
+
+@section hivxescale
+
+Scale progressive linear NV12 DRM PRIME frames on a HiSilicon Hi3798CV200
+VPSS mem2mem node without mapping the pixels in FFmpeg. Set @option{device}
+to the node, @option{w} and @option{h} to the output geometry. In addition
+to HD input, the filter accepts @code{3840x2160} with a 64-byte-aligned
+input pitch if the node negotiates that geometry. Output remains at most
+@code{1920x1088}. Set @option{tnr} to 1 to enable hardware temporal noise
+reduction on HD input with a matching kernel. History begins anew when
+the filter starts a stream. This filter does not convert color space or
+tone map HDR.
+
 @anchor{hwdownload}
 @section hwdownload
 
@@ -19048,6 +19071,74 @@ meaning the whole image) differ by more than a threshold of @option{lo}.
 Default value for @option{hi} is 64*12, default value for @option{lo} is
 64*5, and default value for @option{frac} is 0.33.
 @end table
+
+@section mso9385dip
+
+Use the MSO9385 DIP via its single-planar V4L2 memory-to-memory device to
+scale, convert to RGB, deinterlace, or apply temporal noise reduction.
+
+The filter accepts software @code{yuyv422} frames. FFmpeg can automatically
+convert other software pixel formats. The native linear @code{nv12} software
+surfaces of the MSO9385 video decoder and encoder require CPU pixel-format
+conversion to and from the DIP's packed @code{yuyv422} format. The filter copies
+pixels between software frames and V4L2 buffers. Scaling, the fixed color
+matrix, 3D deinterlacing, and temporal noise reduction run in the DIP.
+
+@table @option
+@item w
+@item h
+Required output width and height. Both input and output widths must be
+multiples of 32 pixels. The minimum width is 64 for @code{yuyv422} and 32 for
+@code{bgr0}. Heights must be at least 16. The input limit is 3840x2160 and
+the output limit is 1920x1088. Each axis can be scaled by at most a factor of
+two in either direction.
+
+@item device
+Path to the DIP video device. By default, the filter scans @file{/dev/video*}
+for the @code{mso9385-dip} driver.
+
+@item deinterlace
+Enable 3D deinterlacing. The output is @code{yuyv422} at the input frame size,
+which must be 1920 pixels wide and 32 through 1080 pixels high, with the height
+a multiple of four. The filter submits each field in display order using the
+input frame's field order, or top field first for frames marked progressive.
+It emits two progressive frames per input frame. The second frame is timed
+half an input frame later using the frame duration or, if unavailable, the
+nominal frame rate. Default is @code{0}.
+
+@item dnr
+Enable temporal noise reduction on progressive @code{yuyv422} frames.
+The input and output must have identical dimensions, 1920 pixels wide and
+16 through 1080 pixels high. This option is mutually exclusive with
+@option{deinterlace}. Default is @code{0}.
+
+@item format
+Output pixel format. The default @code{yuyv422} keeps the YUV encoding.
+Use @code{bgr0} for the hardware's fixed limited-range BT.601 YUV to
+full-range RGB conversion. This mode requires BT.601 limited-range samples at
+the DIP input. The driver uses BT.601 and limited range for unspecified YUV
+matrix and range, respectively. The RGB mode can be combined with scaling.
+@end table
+
+@subsection Examples
+
+Scale a 1920x1080 input to 1280x720:
+@example
+mso9385dip=w=1280:h=720
+@end example
+
+Scale a BT.601 limited-range 1920x1080 input and convert it to packed BGR:
+@example
+mso9385dip=w=1280:h=720:format=bgr0
+@end example
+
+Deinterlace a 1920x1080 input or reduce temporal noise on a progressive
+input of the same size:
+@example
+mso9385dip=w=1920:h=1080:deinterlace=1
+mso9385dip=w=1920:h=1080:dnr=1
+@end example
+
 
 @section msad
 

@@ -5626,6 +5626,26 @@ Reduces detail but attempts to preserve color at extremely low bitrates.
 
 @end table
 
+@section h264_v4l2m2m, hevc_v4l2m2m
+
+V4L2 mem-to-mem encoders. Set @option{-profile:v} and @option{-level:v}
+to request values supported by the selected device. Specify the numeric
+bitstream level ID, for example @code{41} for H.264 level 4.1 and
+@code{123} for HEVC level 4.1. The MSO9385 drivers raise the signaled
+level if their automatic level selection requires one above the requested
+value.
+
+The H.264 @option{-coder} option accepts @code{cavlc} and @code{cabac}.
+Omit it to use the selected device's default for the profile. On the
+MSO9385, Baseline uses CAVLC and Main supports both coders.
+
+Use @option{-color_primaries}, @option{-colorspace}, @option{-color_trc},
+and @option{-color_range} to pass input colorimetry to the device.
+
+@example
+ffmpeg -i input -pix_fmt nv12 -c:v h264_v4l2m2m -profile:v main -coder cabac -level:v 41 output.mp4
+@end example
+
 @c man end VIDEO ENCODERS
 
 @chapter Subtitles Encoders

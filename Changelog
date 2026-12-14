@@ -34,6 +34,9 @@ version 9.1:
 - D3D12 DirectML zero-copy inference for the ONNX Runtime DNN backend
 - side_data bitstream filter
 - JPEG Multi-Picture Format demuxer
+- V4L2-Request stateless hardware decoding (H.264, HEVC, MPEG-2, VP8, VP9, AVS/AVS+)
+- HiVXE/HiSTB V4L2 mem2mem codecs (H.264/HEVC/JPEG/PNG/AVS/AVS2/VP6/RV30/RV40/MPEG-1/MPEG-4/VC-1)
+- hivxescale, hivxedei, hivxebob and mso9385dip hardware video filters
 
 
 version 9.0:

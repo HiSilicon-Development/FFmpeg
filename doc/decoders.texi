@@ -38,6 +38,29 @@ Select an operating point of a scalable AV1 bitstream (0 - 31). Default is 0.
 
 @end table
 
+@section h264
+
+@subsection Two-view MVC with V4L2 requests
+
+The @option{mvc} option enables the Annex-G two-view input path for the
+@code{h264_v4l2request} accelerator. Use @option{-mvc 1 -threads 1} with a raw
+Annex-B H.264 stream containing the base and dependent view pictures in decoding
+order. Each parser packet must contain one view picture. The subset SPS and the
+actual type-20 extension headers identify the views; no private request control
+or base-view substitution is used. Both views are decoded and returned, with
+@code{AV_FRAME_DATA_VIEW_ID} on each output frame. The @option{view_ids} array
+selects output views (@code{-1} selects both); @option{view_ids_available}
+exports their stream-defined IDs. CLI view stream specifiers can route the
+views to different outputs.
+
+This path requires a kernel request decoder implementing MVC NAL ingress,
+combined per-view temporal/inter-view surface ownership, and final ordered
+reference lists in the standard H.264 controls. It accepts complete frame
+pictures; separate-field MVC pictures, SVC, more than two views, and pictures
+requiring more than sixteen combined request DPB entries are rejected. Ordinary
+H.264 decoding is unchanged when @option{mvc} is disabled. This is not the
+stateful @code{H264_MVC} format.
+
 @section hevc
 HEVC (AKA ITU-T H.265 or ISO/IEC 23008-2) decoder.
 
@@ -266,6 +289,37 @@ A :-separate list of hexadecimal plugin UIDs to load in an internal session
 
 @end table
 
+@section mpeg1_v4l2m2m
+
+On the HiSilicon Hi3798CV200 VDH decoder, the wrapper converts MPEG-1
+full-pel motion to equivalent half-pel syntax before queuing the picture.
+The accelerator still reconstructs the pixels. I pictures and already
+half-pel pictures keep their original compressed payload. Full-pel
+directions with @code{f_code=7} are rejected because the required doubled
+range cannot be represented in the MPEG-1 picture header. Use the software
+@code{mpeg1video} decoder for those streams. Other V4L2 drivers receive the
+original packets unchanged.
+
+@section png_v4l2m2m
+
+Stateful V4L2 mem-to-mem PNG decoder for the HiSilicon HiSTB and
+MStar MSO9385 image decoders. On the MSO9385 GPD it accepts non-interlaced
+8-bit grayscale, RGB, grayscale with alpha, and RGBA PNGs without
+@code{tRNS}. Its output pixel format is @code{bgra}.
+
+@example
+ffmpeg -c:v png_v4l2m2m -i image.png -frames:v 1 -pix_fmt bgra -f rawvideo image.bgra
+@end example
+
+@section vp6_v4l2m2m, vp6f_v4l2m2m
+
+Stateful V4L2 decoders for progressive VP6 on the HiSilicon Hi3798CV200.
+These accept arithmetic coding and Huffman coding with a separate
+coefficient partition. Packets carry one elementary picture without FLV
+headers. The wrappers apply the container's visible crop and present
+plain VP6 in top-down order without copying the capture planes. VP6A and
+interlaced pictures are not supported.
+
 @section v210
 
 Uncompressed 4:2:2 10-bit decoder.
@@ -280,6 +334,21 @@ Set the line size of the v210 data in bytes. The default value is 0
 BOXX files.
 
 @end table
+
+@section rv30_v4l2m2m and rv40_v4l2m2m
+
+Stateful V4L2 mem-to-mem wrappers for RealVideo 3.0 and 4.0. In a
+selectively enabled build, use @code{--enable-demuxer=rm} for RealMedia
+input and @code{--enable-decoder=rv30_v4l2m2m,rv40_v4l2m2m} for the
+wrappers. Both require V4L2 M2M support; the RV40 wrapper also requires
+headers defining @code{V4L2_PIX_FMT_RV40}.
+
+On a device that negotiates the HiSilicon-private @code{HR30} OUTPUT
+format, @code{rv30_v4l2m2m} prepends a 65-byte size table derived from
+the initial coded dimensions and RV30 extradata. The demuxed picture
+and its slice table are otherwise unchanged. Standard @code{RV30} and
+@code{RV40} OUTPUT formats do not receive this prefix. The private
+format does not add cross-resolution reference-picture resampling.
 
 @c man end VIDEO DECODERS
 
