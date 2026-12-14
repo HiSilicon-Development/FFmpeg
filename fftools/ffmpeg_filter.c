@@ -210,6 +210,8 @@ typedef struct OutputFilterPriv {
     AVChannelLayout         ch_layout;
     enum AVColorSpace       color_space;
     enum AVColorRange       color_range;
+    enum AVColorPrimaries   color_primaries;
+    enum AVColorTransferCharacteristic color_trc;
     enum AVAlphaMode        alpha_mode;
     enum AVChromaLocation   chroma_location;
 
@@ -981,6 +983,9 @@ int ofilter_bind_enc(OutputFilter *ofilter, unsigned sched_idx_enc,
             ofp->color_range = opts->color_range;
         else
             ofp->color_ranges = opts->color_ranges;
+
+        ofp->color_primaries = opts->color_primaries;
+        ofp->color_trc       = opts->color_trc;
 
         if (opts->alpha_mode != AVALPHA_MODE_UNSPECIFIED)
             ofp->alpha_mode = opts->alpha_mode;
@@ -2552,6 +2557,11 @@ static int choose_out_timebase(OutputFilterPriv *ofp, AVFrame *frame)
         if (fr_sink.num > 0 && fr_sink.den > 0)
             fr = fr_sink;
     }
+    /* A filter may determine its cadence from the first decoded frame,
+     * after downstream links have already been configured. */
+    if (!fr.num && frame->duration > 0)
+        fr = av_inv_q(av_mul_q(frame->time_base,
+                              (AVRational) { frame->duration, 1 }));
 
     if (fps->vsync_method == VSYNC_CFR || fps->vsync_method == VSYNC_VSCFR) {
         if (!fr.num && !fps->framerate_max.num) {
@@ -2865,6 +2875,15 @@ static int fg_output_frame(OutputFilterPriv *ofp, FilterGraphThread *fgt,
                 return ret;
 
             frame_out->pts = ofp->next_pts;
+
+            /* Primaries and transfer options retag frames; unlike matrix and
+             * range, they do not request a pixel conversion from the graph. */
+            if (ofp->color_primaries > AVCOL_PRI_RESERVED0 &&
+                ofp->color_primaries != AVCOL_PRI_UNSPECIFIED)
+                frame_out->color_primaries = ofp->color_primaries;
+            if (ofp->color_trc > AVCOL_TRC_RESERVED0 &&
+                ofp->color_trc != AVCOL_TRC_UNSPECIFIED)
+                frame_out->color_trc = ofp->color_trc;
 
             if (ofp->fps.dropped_keyframe) {
                 frame_out->flags |= AV_FRAME_FLAG_KEY;

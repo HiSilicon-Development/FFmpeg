@@ -321,6 +321,8 @@ typedef struct OutputFilterOptions {
     int                 height;
     enum AVColorSpace   color_space;
     enum AVColorRange   color_range;
+    enum AVColorPrimaries color_primaries;
+    enum AVColorTransferCharacteristic color_trc;
     enum AVAlphaMode    alpha_mode;
     enum AVChromaLocation chroma_location;
 

@@ -16,7 +16,13 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#if __has_include(<stdbit.h>)
 #include <stdbit.h>
+#else
+#define stdc_count_ones(x) __builtin_popcount(x)
+#define stdc_trailing_zeros(x) __builtin_ctz(x)
+#endif
+#include <string.h>
 
 #include "libavutil/avassert.h"
 #include "libavutil/avstring.h"
@@ -704,7 +710,14 @@ static int packet_decode(DecoderPriv *dp, AVPacket *pkt, AVFrame *frame)
     if (pkt && pkt->size == 0)
         return 0;
 
-    if (pkt && (dp->flags & DECODER_FLAG_TS_UNRELIABLE)) {
+    /*
+     * Stateful V4L2 M2M uses OUTPUT timestamps to associate decoded CAPTURE
+     * buffers. Keep generated packet timestamps for raw streams: replacing
+     * them with NOPTS collapses every V4L2 timestamp to zero.
+     */
+    if (pkt && (dp->flags & DECODER_FLAG_TS_UNRELIABLE) &&
+        !(dec->codec->wrapper_name &&
+          !strcmp(dec->codec->wrapper_name, "v4l2m2m"))) {
         pkt->pts = AV_NOPTS_VALUE;
         pkt->dts = AV_NOPTS_VALUE;
     }
@@ -1627,10 +1640,13 @@ static int dec_open(DecoderPriv *dp, AVDictionary **dec_opts,
         return ret;
     }
 
-    if (dp->dec_ctx->hw_device_ctx) {
+    if (dp->dec_ctx->hw_device_ctx &&
+        (dp->hwaccel_output_format == AV_PIX_FMT_NONE ||
+         (av_pix_fmt_desc_get(dp->hwaccel_output_format)->flags & AV_PIX_FMT_FLAG_HWACCEL))) {
         // Update decoder extra_hw_frames option to account for the
-        // frames held in queues inside the ffmpeg utility.  This is
-        // called after avcodec_open2() because the user-set value of
+        // frames held in queues inside the ffmpeg utility. Explicit software
+        // output downloads the frame before sending it to those queues.
+        // This is called after avcodec_open2() because the user-set value of
         // extra_hw_frames becomes valid in there, and we need to add
         // this on top of it.
         int extra_frames = DEFAULT_FRAME_THREAD_QUEUE_SIZE;
