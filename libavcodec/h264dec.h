@@ -132,6 +132,9 @@ typedef struct H264Picture {
     int field_poc[2];       ///< top/bottom POC
     int poc;                ///< frame POC
     int frame_num;          ///< frame_num (raw frame_num from slice header)
+    int mvc_view_id;
+    int mvc_poc;       /* Before MMCO 5 adjusts the temporal POC. */
+    int mvc_inter_view;
     int mmco_reset;         /**< MMCO_RESET set this 1. Reordering code must
                                  not mix pictures before and after MMCO_RESET. */
     int pic_id;             /**< pic_num (short -> no wrap version of pic_num,
@@ -331,6 +334,7 @@ typedef struct H264SliceContext {
     MMCO mmco[H264_MAX_MMCO_COUNT];
     int  nb_mmco;
     int explicit_ref_marking;
+    int ref_pic_marking_bit_size;
 
     int frame_num;
     int idr_pic_id;
@@ -339,14 +343,44 @@ typedef struct H264SliceContext {
     int delta_poc[2];
     int curr_pic_num;
     int max_pic_num;
+    int pic_order_cnt_bit_size;
 } H264SliceContext;
 
 /**
  * H264Context
  */
+/* Only the active view occupies the ordinary H264 syntax state. The other
+ * view's reference marking, POC and display reorder queue remain banked;
+ * decoded pictures and the hardware request context are shared. */
+typedef struct H264MVCViewState {
+    H264POCContext poc;
+    H264Picture *short_ref[32], *long_ref[32];
+    H264Picture *delayed_pic[H264_MAX_DPB_FRAMES + 2];
+    H264Picture *next_output_pic;
+    int last_pocs[H264_MAX_DPB_FRAMES];
+    int next_outputed_poc;
+    int short_ref_count, long_ref_count;
+    int mmco_reset, recovery_frame, frame_recovered;
+    int prev_interlaced_frame;
+} H264MVCViewState;
+
 typedef struct H264Context {
     const AVClass *class;
     AVCodecContext *avctx;
+    int mvc;
+    int *view_ids;
+    unsigned nb_view_ids;
+    unsigned *view_ids_available;
+    unsigned nb_view_ids_available;
+    int mvc_active_view;
+    int mvc_initialized;
+    int mvc_anchor_pic;
+    int mvc_inter_view;
+    const SPS *mvc_sps; /* RefStruct reference */
+    AVBufferRef *mvc_subsps;
+    const H2645NAL *mvc_prefix; /* Borrowed only while submitting its base slice. */
+    H264Picture *mvc_base;
+    H264MVCViewState mvc_view[2];
     VideoDSPContext vdsp;
     H264DSPContext h264dsp;
     H264ChromaContext h264chroma;
@@ -685,7 +719,8 @@ static av_always_inline int get_chroma_qp(const PPS *pps, int t, int qscale)
     return pps->chroma_qp_table[t][qscale];
 }
 
-int ff_h264_field_end(H264Context *h, H264SliceContext *sl, int in_setup);
+int ff_h264_field_end(H264Context *h, H264SliceContext *sl, int in_setup,
+                      int hwaccel_error);
 
 int ff_h264_ref_picture(H264Picture *dst, const H264Picture *src);
 int ff_h264_replace_picture(H264Picture *dst, const H264Picture *src);
