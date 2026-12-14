@@ -27,6 +27,8 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <stdbool.h>
+#include "config_components.h"
 #include "libavcodec/avcodec.h"
 #include "libavutil/mem.h"
 #include "libavutil/pixdesc.h"
@@ -61,6 +63,128 @@ static inline int v4l2_mplane_video(struct v4l2_capability *cap)
     return 0;
 }
 
+static bool v4l2_encoder_full_range(const V4L2m2mContext *s)
+{
+    return s->avctx && s->output.av_codec_id == AV_CODEC_ID_RAWVIDEO &&
+           (s->capture.av_codec_id == AV_CODEC_ID_H264 ||
+            s->capture.av_codec_id == AV_CODEC_ID_HEVC) &&
+           s->avctx->color_range == AVCOL_RANGE_JPEG;
+}
+
+static bool v4l2_encoder_color_matches(const struct v4l2_format *requested,
+                                     const struct v4l2_format *actual)
+{
+    if (V4L2_TYPE_IS_MULTIPLANAR(requested->type)) {
+        const struct v4l2_pix_format_mplane *r = &requested->fmt.pix_mp;
+        const struct v4l2_pix_format_mplane *a = &actual->fmt.pix_mp;
+
+        return (!r->colorspace    || r->colorspace    == a->colorspace) &&
+               (!r->ycbcr_enc     || r->ycbcr_enc     == a->ycbcr_enc) &&
+               (!r->xfer_func     || r->xfer_func     == a->xfer_func) &&
+               (!r->quantization || r->quantization == a->quantization);
+    } else {
+        const struct v4l2_pix_format *r = &requested->fmt.pix;
+        const struct v4l2_pix_format *a = &actual->fmt.pix;
+
+        return (!r->colorspace    || r->colorspace    == a->colorspace) &&
+               (!r->ycbcr_enc     || r->ycbcr_enc     == a->ycbcr_enc) &&
+               (!r->xfer_func     || r->xfer_func     == a->xfer_func) &&
+               (!r->quantization || r->quantization == a->quantization);
+    }
+}
+
+static void v4l2_set_encoder_color(V4L2m2mContext *s)
+{
+    static const enum v4l2_colorspace primaries[] = {
+        [AVCOL_PRI_BT709]     = V4L2_COLORSPACE_REC709,
+        [AVCOL_PRI_BT470M]    = V4L2_COLORSPACE_470_SYSTEM_M,
+        [AVCOL_PRI_BT470BG]   = V4L2_COLORSPACE_470_SYSTEM_BG,
+        [AVCOL_PRI_SMPTE170M] = V4L2_COLORSPACE_SMPTE170M,
+        [AVCOL_PRI_SMPTE240M] = V4L2_COLORSPACE_SMPTE240M,
+        [AVCOL_PRI_BT2020]    = V4L2_COLORSPACE_BT2020,
+        [AVCOL_PRI_SMPTE431]  = V4L2_COLORSPACE_DCI_P3,
+    };
+    static const struct {
+        enum v4l2_ycbcr_encoding ycbcr;
+        enum v4l2_colorspace nominal_colorspace;
+    } matrices[] = {
+        [AVCOL_SPC_BT709]      = { V4L2_YCBCR_ENC_709,            V4L2_COLORSPACE_REC709 },
+        [AVCOL_SPC_BT470BG]    = { V4L2_YCBCR_ENC_601,            V4L2_COLORSPACE_470_SYSTEM_BG },
+        [AVCOL_SPC_SMPTE170M]  = { V4L2_YCBCR_ENC_601,            V4L2_COLORSPACE_SMPTE170M },
+        [AVCOL_SPC_SMPTE240M]  = { V4L2_YCBCR_ENC_SMPTE240M,       V4L2_COLORSPACE_SMPTE240M },
+        [AVCOL_SPC_BT2020_NCL] = { V4L2_YCBCR_ENC_BT2020,          V4L2_COLORSPACE_BT2020 },
+        [AVCOL_SPC_BT2020_CL]  = { V4L2_YCBCR_ENC_BT2020_CONST_LUM, V4L2_COLORSPACE_BT2020 },
+    };
+    static const struct {
+        enum v4l2_xfer_func xfer;
+        enum v4l2_colorspace nominal_colorspace;
+    } transfers[] = {
+        [AVCOL_TRC_BT709]        = { V4L2_XFER_FUNC_709,       V4L2_COLORSPACE_REC709 },
+        [AVCOL_TRC_SMPTE170M]    = { V4L2_XFER_FUNC_709,       V4L2_COLORSPACE_SMPTE170M },
+        [AVCOL_TRC_SMPTE240M]    = { V4L2_XFER_FUNC_SMPTE240M, V4L2_COLORSPACE_SMPTE240M },
+        [AVCOL_TRC_BT2020_10]    = { V4L2_XFER_FUNC_709,       V4L2_COLORSPACE_BT2020 },
+        [AVCOL_TRC_BT2020_12]    = { V4L2_XFER_FUNC_709,       V4L2_COLORSPACE_BT2020 },
+        [AVCOL_TRC_IEC61966_2_1] = { V4L2_XFER_FUNC_SRGB,      V4L2_COLORSPACE_SRGB },
+        [AVCOL_TRC_LINEAR]      = { .xfer = V4L2_XFER_FUNC_NONE },
+        [AVCOL_TRC_SMPTE2084]   = { .xfer = V4L2_XFER_FUNC_SMPTE2084 },
+        [AVCOL_TRC_ARIB_STD_B67] = { .xfer = V4L2_XFER_FUNC_ARIB_STD_B67 },
+    };
+    const AVCodecContext *avctx = s->avctx;
+    struct v4l2_format *fmt = &s->output.format;
+    enum v4l2_colorspace colorspace = V4L2_COLORSPACE_DEFAULT;
+    enum v4l2_ycbcr_encoding ycbcr = V4L2_YCBCR_ENC_DEFAULT;
+    enum v4l2_quantization quantization = V4L2_QUANTIZATION_DEFAULT;
+    enum v4l2_xfer_func xfer = V4L2_XFER_FUNC_DEFAULT;
+
+    if (!avctx || s->output.av_codec_id != AV_CODEC_ID_RAWVIDEO ||
+        (s->capture.av_codec_id != AV_CODEC_ID_H264 &&
+         s->capture.av_codec_id != AV_CODEC_ID_HEVC))
+        return;
+
+    if ((unsigned)avctx->color_primaries < FF_ARRAY_ELEMS(primaries))
+        colorspace = primaries[avctx->color_primaries];
+
+    /* Use the nominal colorspace when only the matrix or transfer is set. */
+    if ((unsigned)avctx->colorspace < FF_ARRAY_ELEMS(matrices)) {
+        ycbcr = matrices[avctx->colorspace].ycbcr;
+        if (colorspace == V4L2_COLORSPACE_DEFAULT)
+            colorspace = matrices[avctx->colorspace].nominal_colorspace;
+    }
+    if ((unsigned)avctx->color_trc < FF_ARRAY_ELEMS(transfers)) {
+        xfer = transfers[avctx->color_trc].xfer;
+        if (colorspace == V4L2_COLORSPACE_DEFAULT)
+            colorspace = transfers[avctx->color_trc].nominal_colorspace;
+    }
+    if (colorspace != V4L2_COLORSPACE_DEFAULT) {
+        if (ycbcr == V4L2_YCBCR_ENC_DEFAULT)
+            ycbcr = V4L2_MAP_YCBCR_ENC_DEFAULT(colorspace);
+        if (xfer == V4L2_XFER_FUNC_DEFAULT)
+            xfer = V4L2_MAP_XFER_FUNC_DEFAULT(colorspace);
+    }
+
+    if (avctx->color_range == AVCOL_RANGE_JPEG)
+        quantization = V4L2_QUANTIZATION_FULL_RANGE;
+    else if (avctx->color_range == AVCOL_RANGE_MPEG)
+        quantization = V4L2_QUANTIZATION_LIM_RANGE;
+
+    if (colorspace == V4L2_COLORSPACE_DEFAULT && ycbcr == V4L2_YCBCR_ENC_DEFAULT &&
+        xfer == V4L2_XFER_FUNC_DEFAULT && quantization == V4L2_QUANTIZATION_DEFAULT)
+        return;
+
+    if (V4L2_TYPE_IS_MULTIPLANAR(s->output.type)) {
+        fmt->fmt.pix_mp.colorspace = colorspace;
+        fmt->fmt.pix_mp.ycbcr_enc = ycbcr;
+        fmt->fmt.pix_mp.quantization = quantization;
+        fmt->fmt.pix_mp.xfer_func = xfer;
+    } else {
+        fmt->fmt.pix.colorspace = colorspace;
+        fmt->fmt.pix.priv = V4L2_PIX_FMT_PRIV_MAGIC;
+        fmt->fmt.pix.ycbcr_enc = ycbcr;
+        fmt->fmt.pix.quantization = quantization;
+        fmt->fmt.pix.xfer_func = xfer;
+    }
+}
+
 static int v4l2_prepare_contexts(V4L2m2mContext *s, int probe)
 {
     struct v4l2_capability cap;
@@ -70,13 +194,52 @@ static int v4l2_prepare_contexts(V4L2m2mContext *s, int probe)
     s->capture.done = s->output.done = 0;
     s->capture.name = "capture";
     s->output.name = "output";
-    atomic_init(&s->refcount, 0);
-    sem_init(&s->refsync, 0, 0);
 
     memset(&cap, 0, sizeof(cap));
     ret = ioctl(s->fd, VIDIOC_QUERYCAP, &cap);
     if (ret < 0)
         return ret;
+    if (s->output.av_codec_id == AV_CODEC_ID_PNG) {
+        const char *driver = (const char *)cap.driver;
+
+        if (!strcmp(driver, "histb-png"))
+            s->capture.av_pix_fmt = AV_PIX_FMT_RGBA;
+        else if (!strcmp(driver, "mso9385-gpd"))
+            s->capture.av_pix_fmt = AV_PIX_FMT_BGRA;
+        else
+            return AVERROR(ENODEV);
+    }
+    if (v4l2_encoder_full_range(s)) {
+        const char *driver = (const char *)cap.driver;
+
+        if (s->capture.av_codec_id == AV_CODEC_ID_H264) {
+            if (strcmp(driver, "mso9385-mfe") &&
+                (strcmp(driver, "histb-venc") || !v4l2_mplane_video(&cap)))
+                return AVERROR(ENODEV);
+        } else if (strcmp(driver, "mso9385-mhe")) {
+            return AVERROR(ENODEV);
+        }
+    }
+#if CONFIG_MPEG1_V4L2M2M_DECODER
+    if (!probe && s->output.av_codec_id == AV_CODEC_ID_MPEG1VIDEO)
+        s->mpeg1.enabled = (!strcmp((const char *)cap.driver, "histb-vdec") &&
+                            !strncmp((const char *)cap.card,
+                                     "HiSilicon Hi3798CV200 VDH",
+                                     sizeof("HiSilicon Hi3798CV200 VDH") - 1)) ||
+                           (!strcmp((const char *)cap.driver, "gk-vdec") &&
+                            !strncmp((const char *)cap.card,
+                                     "Goke GK6323V100C VDH decoder",
+                                     sizeof("Goke GK6323V100C VDH decoder") - 1));
+#endif
+#if CONFIG_VP6_V4L2M2M_DECODER || CONFIG_VP6F_V4L2M2M_DECODER
+    if ((s->output.av_codec_id == AV_CODEC_ID_VP6 ||
+         s->output.av_codec_id == AV_CODEC_ID_VP6F) &&
+        ((strcmp((const char *)cap.driver, "histb-vdec") ||
+          strncmp((const char *)cap.card, "HiSilicon Hi3798CV200 VDH",
+                  sizeof("HiSilicon Hi3798CV200 VDH") - 1)) &&
+         strcmp((const char *)cap.driver, "gk-vdec")))
+        return AVERROR(ENODEV);
+#endif
 
     av_log(log_ctx, probe ? AV_LOG_DEBUG : AV_LOG_INFO,
                      "driver '%s' on card '%s' in %s mode\n", cap.driver, cap.card,
@@ -160,6 +323,8 @@ static av_cold int v4l2_configure_contexts(V4L2m2mContext *s)
                                                cfmt.fmt.pix.pixelformat),
                                  av_get_pix_fmt_name(s->capture.av_pix_fmt) ?: "none");
 
+    v4l2_set_encoder_color(s);
+    ofmt = s->output.format;
     ret = ff_v4l2_context_set_format(&s->output);
     if (ret) {
         av_log(log_ctx, AV_LOG_ERROR, "can't set v4l2 output format\n");
@@ -170,6 +335,35 @@ static av_cold int v4l2_configure_contexts(V4L2m2mContext *s)
     if (ret) {
         av_log(log_ctx, AV_LOG_ERROR, "can't to set v4l2 capture format\n");
         goto error;
+    }
+
+    if (s->output.av_codec_id == AV_CODEC_ID_RAWVIDEO &&
+        (s->capture.av_codec_id == AV_CODEC_ID_H264 ||
+         s->capture.av_codec_id == AV_CODEC_ID_HEVC) &&
+        (!v4l2_encoder_color_matches(&ofmt, &s->output.format) ||
+         !v4l2_encoder_color_matches(&ofmt, &s->capture.format))) {
+        av_log(log_ctx, AV_LOG_ERROR, "V4L2 encoder did not preserve requested colorimetry\n");
+        ret = AVERROR(ENOTSUP);
+        goto error;
+    }
+    if (s->output.av_codec_id == AV_CODEC_ID_PNG) {
+        const struct v4l2_pix_format *out = &s->output.format.fmt.pix;
+        const struct v4l2_pix_format *cap = &s->capture.format.fmt.pix;
+        unsigned int align = s->capture.av_pix_fmt == AV_PIX_FMT_BGRA ? 8 : 16;
+        unsigned int stride = FFALIGN(s->capture.width * 4, align);
+
+        if (s->output.type != V4L2_BUF_TYPE_VIDEO_OUTPUT ||
+            s->capture.type != V4L2_BUF_TYPE_VIDEO_CAPTURE ||
+            ff_v4l2_format_v4l2_to_avcodec(out->pixelformat) != AV_CODEC_ID_PNG ||
+            ff_v4l2_format_v4l2_to_avfmt(cap->pixelformat, AV_CODEC_ID_RAWVIDEO) != s->capture.av_pix_fmt ||
+            out->width != s->output.width || out->height != s->output.height ||
+            cap->width != s->capture.width || cap->height != s->capture.height ||
+            cap->bytesperline != stride ||
+            cap->sizeimage != stride * cap->height) {
+            av_log(log_ctx, AV_LOG_ERROR, "Unsupported V4L2 PNG queue format\n");
+            ret = AVERROR(EINVAL);
+            goto error;
+        }
     }
 
     ret = ff_v4l2_context_init(&s->output);
@@ -253,7 +447,8 @@ static void v4l2_m2m_destroy_context(AVRefStructOpaque unused, void *context)
     V4L2m2mContext *s = context;
 
     ff_v4l2_context_release(&s->capture);
-    sem_destroy(&s->refsync);
+    if (s->refsync_initialized)
+        sem_destroy(&s->refsync);
 
     if (s->fd >= 0)
         close(s->fd);
@@ -280,6 +475,8 @@ av_cold int ff_v4l2_m2m_codec_end(V4L2m2mPriv *priv)
     }
 
     ff_v4l2_context_release(&s->output);
+    if (s->capture.defer_requeue)
+        s->avctx = NULL;
 
     s->self_ref = NULL;
     av_refstruct_unref(&priv->context);
@@ -294,6 +491,12 @@ av_cold int ff_v4l2_m2m_codec_init(V4L2m2mPriv *priv)
     DIR *dirp;
 
     V4L2m2mContext *s = priv->context;
+
+    if (s->avctx && av_codec_is_encoder(s->avctx->codec) && !s->frame) {
+        s->frame = av_frame_alloc();
+        if (!s->frame)
+            return AVERROR(ENOMEM);
+    }
 
     dirp = opendir("/dev");
     if (!dirp)
@@ -342,12 +545,15 @@ int ff_v4l2_m2m_create_context(V4L2m2mPriv *priv, V4L2m2mContext **s)
     priv->context->self_ref = priv->context;
     priv->context->fd = -1;
 
-    priv->context->frame = av_frame_alloc();
-    if (!priv->context->frame) {
+    atomic_init(&(*s)->refcount, 0);
+    if (sem_init(&(*s)->refsync, 0, 0) < 0) {
+        int ret = AVERROR(errno);
+
         av_refstruct_unref(&priv->context);
-        *s = NULL; /* freed when unreferencing context */
-        return AVERROR(ENOMEM);
+        *s = NULL;
+        return ret;
     }
+    (*s)->refsync_initialized = 1;
 
     return 0;
 }

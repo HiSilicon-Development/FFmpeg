@@ -48,6 +48,21 @@ typedef struct V4L2Context {
     enum v4l2_buf_type type;
 
     /**
+     * Memory model used for this queue. Zero selects the traditional MMAP
+     * path; encoders may select DMABUF for DRM PRIME input frames.
+     */
+    enum v4l2_memory memory;
+
+    /** Requested DMA row pitch; zero lets the driver choose its layout. */
+    int bytesperline;
+
+    /** Minimum compressed buffer size; zero uses the default estimate. */
+    uint32_t sizeimage;
+
+    /** Publish released CAPTURE buffers for decoder-thread requeue. */
+    int defer_requeue;
+
+    /**
      * AVPixelFormat corresponding to this buffer context.
      * AV_PIX_FMT_NONE means this is an encoded stream.
      */
@@ -160,6 +175,9 @@ int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt);
  * @return 0 in case of success, AVERROR(EAGAIN) if no buffer was ready, another negative error in case of error.
  */
 int ff_v4l2_context_dequeue_frame(V4L2Context* ctx, AVFrame* f, int timeout);
+
+/* Wait for one already queued buffer, ignoring events and the other queue. */
+int ff_v4l2_context_wait_buffer(V4L2Context *ctx, V4L2Buffer **buf, int timeout_ms);
 
 /**
  * Enqueues a buffer to a V4L2Context from an AVPacket

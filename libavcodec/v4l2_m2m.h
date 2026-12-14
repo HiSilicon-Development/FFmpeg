@@ -51,12 +51,21 @@ typedef struct V4L2m2mContext {
     /* dynamic stream reconfig */
     AVCodecContext *avctx;
     sem_t refsync;
+    int refsync_initialized;
     atomic_uint refcount;
     int reinit;
 
     /* null frame/packet received */
     int draining;
     AVPacket buf_pkt;
+
+    struct {
+        int enabled;
+        int started;
+        int prepared;
+        int width, height;
+        int next_width, next_height;
+    } mpeg1;
 
     /* Reference to a frame. Only used during encoding */
     AVFrame *frame;
@@ -72,9 +81,18 @@ typedef struct V4L2m2mPriv {
     AVClass *class;
 
     V4L2m2mContext *context;   ///< RefStruct reference
+    AVCodecParserContext *mpeg4_parser;
+    int wmv3_sequence_queued;
+    int mpeg4_headers_queued;
+    int vp6_visible_width, vp6_visible_height;
 
     int num_output_buffers;
     int num_capture_buffers;
+    int rotate;
+    int roi;
+    char *roi_regions;
+    int intra_refresh;
+    int coder;
 } V4L2m2mPriv;
 
 /**

@@ -22,6 +22,7 @@
  */
 
 #include <linux/videodev2.h>
+#include <stdbool.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -29,10 +30,19 @@
 #include <poll.h>
 #include "libavcodec/avcodec.h"
 #include "libavutil/attributes.h"
+#include "libavutil/macros.h"
+#include "libavutil/hwcontext.h"
+#include "libavutil/hwcontext_drm.h"
+#include "libavutil/hwcontext_v4l2request.h"
+#include "libavutil/imgutils.h"
+#include "libavutil/intreadwrite.h"
+#include "libavutil/mastering_display_metadata.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/refstruct.h"
+#include "decode.h"
 #include "v4l2_context.h"
 #include "v4l2_buffers.h"
+#include "v4l2_fmt.h"
 #include "v4l2_m2m.h"
 
 #ifndef USEC_PER_SEC
@@ -53,13 +63,18 @@ static inline AVCodecContext *logger(V4L2Buffer *buf)
     return buf_to_m2mctx(buf)->avctx;
 }
 
+static enum v4l2_memory v4l2_context_memory(const V4L2Context *ctx)
+{
+    return ctx->memory ? ctx->memory : V4L2_MEMORY_MMAP;
+}
+
 static inline AVRational v4l2_get_timebase(V4L2Buffer *avbuf)
 {
     V4L2m2mContext *s = buf_to_m2mctx(avbuf);
 
     if (s->avctx->pkt_timebase.num)
         return s->avctx->pkt_timebase;
-    return s->avctx->time_base;
+    return s->avctx->time_base.num ? s->avctx->time_base : v4l2_timebase;
 }
 
 static inline void v4l2_set_pts(V4L2Buffer *out, int64_t pts)
@@ -88,31 +103,22 @@ static inline int64_t v4l2_get_pts(V4L2Buffer *avbuf)
 
 static enum AVColorPrimaries v4l2_get_color_primaries(V4L2Buffer *buf)
 {
-    enum v4l2_ycbcr_encoding ycbcr;
     enum v4l2_colorspace cs;
 
     cs = V4L2_TYPE_IS_MULTIPLANAR(buf->buf.type) ?
         buf->context->format.fmt.pix_mp.colorspace :
         buf->context->format.fmt.pix.colorspace;
 
-    ycbcr = V4L2_TYPE_IS_MULTIPLANAR(buf->buf.type) ?
-        buf->context->format.fmt.pix_mp.ycbcr_enc:
-        buf->context->format.fmt.pix.ycbcr_enc;
-
-    switch(ycbcr) {
-    case V4L2_YCBCR_ENC_XV709:
-    case V4L2_YCBCR_ENC_709: return AVCOL_PRI_BT709;
-    case V4L2_YCBCR_ENC_XV601:
-    case V4L2_YCBCR_ENC_601:return AVCOL_PRI_BT470M;
-    default:
-        break;
-    }
-
     switch(cs) {
+    case V4L2_COLORSPACE_REC709:
+    case V4L2_COLORSPACE_SRGB:
+    case V4L2_COLORSPACE_JPEG: return AVCOL_PRI_BT709;
+    case V4L2_COLORSPACE_470_SYSTEM_M: return AVCOL_PRI_BT470M;
     case V4L2_COLORSPACE_470_SYSTEM_BG: return AVCOL_PRI_BT470BG;
     case V4L2_COLORSPACE_SMPTE170M: return AVCOL_PRI_SMPTE170M;
     case V4L2_COLORSPACE_SMPTE240M: return AVCOL_PRI_SMPTE240M;
     case V4L2_COLORSPACE_BT2020: return AVCOL_PRI_BT2020;
+    case V4L2_COLORSPACE_DCI_P3: return AVCOL_PRI_SMPTE431;
     default:
         break;
     }
@@ -128,6 +134,16 @@ static enum AVColorRange v4l2_get_color_range(V4L2Buffer *buf)
         buf->context->format.fmt.pix_mp.quantization :
         buf->context->format.fmt.pix.quantization;
 
+    if (qt == V4L2_QUANTIZATION_DEFAULT) {
+        const struct v4l2_format *fmt = &buf->context->format;
+        enum v4l2_colorspace cs = V4L2_TYPE_IS_MULTIPLANAR(fmt->type) ?
+            fmt->fmt.pix_mp.colorspace : fmt->fmt.pix.colorspace;
+        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(buf->context->av_pix_fmt);
+
+        if (cs != V4L2_COLORSPACE_DEFAULT)
+            qt = V4L2_MAP_QUANTIZATION_DEFAULT(desc && (desc->flags & AV_PIX_FMT_FLAG_RGB),
+                                             cs, 0);
+    }
     switch (qt) {
     case V4L2_QUANTIZATION_LIM_RANGE: return AVCOL_RANGE_MPEG;
     case V4L2_QUANTIZATION_FULL_RANGE: return AVCOL_RANGE_JPEG;
@@ -151,20 +167,25 @@ static enum AVColorSpace v4l2_get_color_space(V4L2Buffer *buf)
         buf->context->format.fmt.pix_mp.ycbcr_enc:
         buf->context->format.fmt.pix.ycbcr_enc;
 
-    switch(cs) {
-    case V4L2_COLORSPACE_SRGB: return AVCOL_SPC_RGB;
-    case V4L2_COLORSPACE_REC709: return AVCOL_SPC_BT709;
-    case V4L2_COLORSPACE_470_SYSTEM_M: return AVCOL_SPC_FCC;
-    case V4L2_COLORSPACE_470_SYSTEM_BG: return AVCOL_SPC_BT470BG;
-    case V4L2_COLORSPACE_SMPTE170M: return AVCOL_SPC_SMPTE170M;
-    case V4L2_COLORSPACE_SMPTE240M: return AVCOL_SPC_SMPTE240M;
-    case V4L2_COLORSPACE_BT2020:
-        if (ycbcr == V4L2_YCBCR_ENC_BT2020_CONST_LUM)
-            return AVCOL_SPC_BT2020_CL;
-        else
-             return AVCOL_SPC_BT2020_NCL;
-    default:
-        break;
+    if (ycbcr == V4L2_YCBCR_ENC_DEFAULT && cs != V4L2_COLORSPACE_DEFAULT)
+        ycbcr = V4L2_MAP_YCBCR_ENC_DEFAULT(cs);
+
+    if (buf->context->av_pix_fmt != AV_PIX_FMT_NONE) {
+        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(buf->context->av_pix_fmt);
+
+        if (desc && (desc->flags & AV_PIX_FMT_FLAG_RGB))
+            return AVCOL_SPC_RGB;
+    }
+    switch (ycbcr) {
+    case V4L2_YCBCR_ENC_709:
+    case V4L2_YCBCR_ENC_XV709: return AVCOL_SPC_BT709;
+    case V4L2_YCBCR_ENC_601:
+    case V4L2_YCBCR_ENC_XV601:
+        return cs == V4L2_COLORSPACE_SMPTE170M ? AVCOL_SPC_SMPTE170M : AVCOL_SPC_BT470BG;
+    case V4L2_YCBCR_ENC_SMPTE240M: return AVCOL_SPC_SMPTE240M;
+    case V4L2_YCBCR_ENC_BT2020: return AVCOL_SPC_BT2020_NCL;
+    case V4L2_YCBCR_ENC_BT2020_CONST_LUM: return AVCOL_SPC_BT2020_CL;
+    default: break;
     }
 
     return AVCOL_SPC_UNSPECIFIED;
@@ -172,7 +193,6 @@ static enum AVColorSpace v4l2_get_color_space(V4L2Buffer *buf)
 
 static enum AVColorTransferCharacteristic v4l2_get_color_trc(V4L2Buffer *buf)
 {
-    enum v4l2_ycbcr_encoding ycbcr;
     enum v4l2_xfer_func xfer;
     enum v4l2_colorspace cs;
 
@@ -180,36 +200,21 @@ static enum AVColorTransferCharacteristic v4l2_get_color_trc(V4L2Buffer *buf)
         buf->context->format.fmt.pix_mp.colorspace :
         buf->context->format.fmt.pix.colorspace;
 
-    ycbcr = V4L2_TYPE_IS_MULTIPLANAR(buf->buf.type) ?
-        buf->context->format.fmt.pix_mp.ycbcr_enc:
-        buf->context->format.fmt.pix.ycbcr_enc;
-
     xfer = V4L2_TYPE_IS_MULTIPLANAR(buf->buf.type) ?
         buf->context->format.fmt.pix_mp.xfer_func:
         buf->context->format.fmt.pix.xfer_func;
+    if (xfer == V4L2_XFER_FUNC_DEFAULT && cs != V4L2_COLORSPACE_DEFAULT)
+        xfer = V4L2_MAP_XFER_FUNC_DEFAULT(cs);
 
     switch (xfer) {
-    case V4L2_XFER_FUNC_709: return AVCOL_TRC_BT709;
+    case V4L2_XFER_FUNC_709:
+        return cs == V4L2_COLORSPACE_SMPTE170M ? AVCOL_TRC_SMPTE170M : AVCOL_TRC_BT709;
     case V4L2_XFER_FUNC_SRGB: return AVCOL_TRC_IEC61966_2_1;
     case V4L2_XFER_FUNC_SMPTE240M: return AVCOL_TRC_SMPTE240M;
     case V4L2_XFER_FUNC_NONE: return AVCOL_TRC_LINEAR;
     case V4L2_XFER_FUNC_SMPTE2084: return AVCOL_TRC_SMPTE2084;
-    default:
-        break;
-    }
-
-    switch (cs) {
-    case V4L2_COLORSPACE_470_SYSTEM_M: return AVCOL_TRC_GAMMA22;
-    case V4L2_COLORSPACE_470_SYSTEM_BG: return AVCOL_TRC_GAMMA28;
-    case V4L2_COLORSPACE_SMPTE170M: return AVCOL_TRC_SMPTE170M;
-    case V4L2_COLORSPACE_SMPTE240M: return AVCOL_TRC_SMPTE240M;
-    default:
-        break;
-    }
-
-    switch (ycbcr) {
-    case V4L2_YCBCR_ENC_XV709:
-    case V4L2_YCBCR_ENC_XV601: return AVCOL_TRC_BT1361_ECG;
+    case V4L2_XFER_FUNC_ARIB_STD_B67: return AVCOL_TRC_ARIB_STD_B67;
+    case V4L2_XFER_FUNC_DCI_P3: return AVCOL_TRC_SMPTE428;
     default:
         break;
     }
@@ -223,6 +228,11 @@ static void v4l2_get_interlacing(AVFrame *frame, V4L2Buffer *buf)
         buf->context->format.fmt.pix_mp.field :
         buf->context->format.fmt.pix.field;
 
+    /* Prefer the per-buffer field reported by the driver: the scan type
+     * can change mid-stream (e.g. PAFF/MBAFF and progressive switching). */
+    if (buf->buf.field != V4L2_FIELD_ANY)
+        field = buf->buf.field;
+
     switch (field) {
     case V4L2_FIELD_INTERLACED:
     case V4L2_FIELD_INTERLACED_TB:
@@ -234,6 +244,86 @@ static void v4l2_get_interlacing(AVFrame *frame, V4L2Buffer *buf)
     }
 }
 
+#if defined(V4L2_CID_COLORIMETRY_HDR10_MASTERING_DISPLAY) || defined(V4L2_CID_COLORIMETRY_HDR10_CLL_INFO)
+static int v4l2_get_hdr_control(V4L2Buffer *buf, uint32_t id, void *data, size_t size)
+{
+    struct v4l2_ext_control ctrl = { .id = id, .size = size, .ptr = data };
+    struct v4l2_ext_controls ctrls = { .count = 1, .controls = &ctrl };
+
+    if (ioctl(buf_to_m2mctx(buf)->fd, VIDIOC_G_EXT_CTRLS, &ctrls) < 0) {
+        if (errno == EINVAL || errno == ENOTTY || errno == ENODATA)
+            return 0;
+        return AVERROR(errno);
+    }
+    return 1;
+}
+#endif
+
+static int v4l2_get_hdr_metadata(AVFrame *frame, V4L2Buffer *buf)
+{
+#ifdef V4L2_CID_COLORIMETRY_HDR10_MASTERING_DISPLAY
+    struct v4l2_ctrl_hdr10_mastering_display mastering = { 0 };
+    int has_primaries;
+    int has_luminance;
+    int ret;
+
+    ret = v4l2_get_hdr_control(buf, V4L2_CID_COLORIMETRY_HDR10_MASTERING_DISPLAY,
+                             &mastering, sizeof(mastering));
+    if (ret < 0)
+        return ret;
+    has_primaries = mastering.white_point_x && mastering.white_point_y;
+    for (int i = 0; i < 3; i++)
+        has_primaries &= mastering.display_primaries_x[i] && mastering.display_primaries_y[i];
+    has_luminance = mastering.max_display_mastering_luminance ||
+                    mastering.min_display_mastering_luminance;
+    if (ret && (has_primaries || has_luminance)) {
+        AVMasteringDisplayMetadata *metadata;
+
+        ret = ff_decode_mastering_display_new(logger(buf), frame, &metadata);
+        if (ret < 0)
+            return ret;
+        if (metadata) {
+            /* V4L2/SEI use G, B, R; AVFrame uses R, G, B. */
+            static const uint8_t primary_order[3] = { 2, 0, 1 };
+
+            for (int i = 0; i < 3; i++) {
+                int p = primary_order[i];
+                metadata->display_primaries[i][0] = (AVRational) { mastering.display_primaries_x[p], 50000 };
+                metadata->display_primaries[i][1] = (AVRational) { mastering.display_primaries_y[p], 50000 };
+            }
+            metadata->white_point[0] = (AVRational) { mastering.white_point_x, 50000 };
+            metadata->white_point[1] = (AVRational) { mastering.white_point_y, 50000 };
+            metadata->max_luminance = av_make_q(mastering.max_display_mastering_luminance, 10000);
+            metadata->min_luminance = av_make_q(mastering.min_display_mastering_luminance, 10000);
+            metadata->has_primaries = has_primaries;
+            metadata->has_luminance = has_luminance;
+        }
+    }
+#endif
+#ifdef V4L2_CID_COLORIMETRY_HDR10_CLL_INFO
+    {
+        struct v4l2_ctrl_hdr10_cll_info cll = { 0 };
+        int ret = v4l2_get_hdr_control(buf, V4L2_CID_COLORIMETRY_HDR10_CLL_INFO,
+                                     &cll, sizeof(cll));
+
+        if (ret < 0)
+            return ret;
+        if (ret && (cll.max_content_light_level || cll.max_pic_average_light_level)) {
+            AVContentLightMetadata *metadata;
+
+            ret = ff_decode_content_light_new(logger(buf), frame, &metadata);
+            if (ret < 0)
+                return ret;
+            if (metadata) {
+                metadata->MaxCLL = cll.max_content_light_level;
+                metadata->MaxFALL = cll.max_pic_average_light_level;
+            }
+        }
+    }
+#endif
+    return 0;
+}
+
 static void v4l2_free_buffer(void *opaque, uint8_t *unused)
 {
     V4L2Buffer* avbuf = opaque;
@@ -241,6 +331,16 @@ static void v4l2_free_buffer(void *opaque, uint8_t *unused)
 
     if (atomic_fetch_sub(&avbuf->context_refcount, 1) == 1) {
         atomic_fetch_sub_explicit(&s->refcount, 1, memory_order_acq_rel);
+
+        if (avbuf->context->defer_requeue) {
+            const V4L2m2mContext *ref = avbuf->context_ref;
+
+            avbuf->context_ref = NULL;
+            atomic_store_explicit(&avbuf->status, V4L2BUF_AVAILABLE,
+                                  memory_order_release);
+            av_refstruct_unref(&ref);
+            return;
+        }
 
         if (s->reinit) {
             if (!atomic_load(&s->refcount))
@@ -296,26 +396,153 @@ static int v4l2_buf_to_bufref(V4L2Buffer *in, int plane, AVBufferRef **buf)
     return ret;
 }
 
-static int v4l2_bufref_to_buf(V4L2Buffer *out, int plane, const uint8_t* data, int size, int offset)
+static int v4l2_bufref_to_buf(V4L2Buffer *out, int plane, const uint8_t *data,
+                              size_t size, size_t offset)
 {
-    unsigned int bytesused, length;
+    size_t length;
 
-    if (plane >= out->num_planes)
+    if (plane < 0 || plane >= out->num_planes || (!data && size))
         return AVERROR(EINVAL);
 
     length = out->plane_info[plane].length;
-    bytesused = FFMIN(size+offset, length);
-
-    memcpy((uint8_t*)out->plane_info[plane].mm_addr+offset, data, FFMIN(size, length-offset));
+    if (length > UINT32_MAX)
+        return AVERROR(EINVAL);
+    if (offset > length || size > length - offset)
+        return AVERROR(ENOSPC);
+    if (size)
+        memcpy((uint8_t *)out->plane_info[plane].mm_addr + offset, data, size);
 
     if (V4L2_TYPE_IS_MULTIPLANAR(out->buf.type)) {
-        out->planes[plane].bytesused = bytesused;
+        out->planes[plane].bytesused = offset + size;
         out->planes[plane].length = length;
     } else {
-        out->buf.bytesused = bytesused;
+        out->buf.bytesused = offset + size;
         out->buf.length = length;
     }
 
+    return 0;
+}
+
+static int v4l2_frame_plane_bounds(const AVFrame *frame, int plane,
+                                   size_t row_bytes, unsigned int rows)
+{
+    const AVBufferRef *buf;
+    uintptr_t buf_addr, data_addr, first_addr;
+    size_t abs_stride, back, offset, span;
+    int stride;
+
+    if (plane < 0 || plane >= AV_NUM_DATA_POINTERS || !rows || !row_bytes ||
+        !frame->data[plane])
+        return AVERROR(EINVAL);
+
+    stride = frame->linesize[plane];
+    abs_stride = stride < 0 ? -(int64_t)stride : stride;
+    if (abs_stride < row_bytes || rows - 1 > (SIZE_MAX - row_bytes) / abs_stride)
+        return AVERROR(EINVAL);
+
+    back = (size_t)(rows - 1) * abs_stride;
+    span = back + row_bytes;
+    if (back > PTRDIFF_MAX || span > PTRDIFF_MAX)
+        return AVERROR(EINVAL);
+
+    buf = av_frame_get_plane_buffer(frame, plane);
+    if (!buf)
+        return AVERROR(EINVAL);
+
+    data_addr = (uintptr_t)frame->data[plane];
+    if (stride < 0 && back > data_addr)
+        return AVERROR(EINVAL);
+    first_addr = stride < 0 ? data_addr - back : data_addr;
+    buf_addr = (uintptr_t)buf->data;
+    if (first_addr < buf_addr)
+        return AVERROR(EINVAL);
+
+    offset = first_addr - buf_addr;
+    if (offset > buf->size || span > buf->size - offset)
+        return AVERROR(EINVAL);
+
+    return 0;
+}
+
+static int v4l2_buffer_swframe_nv12_to_buf(const AVFrame *frame,
+                                            V4L2Buffer *out,
+                                            uint32_t pixel_format)
+{
+    const struct v4l2_format *fmt = &out->context->format;
+    const int is_mplane = V4L2_TYPE_IS_MULTIPLANAR(fmt->type);
+    uint8_t *dst = out->plane_info[0].mm_addr;
+    unsigned int src_width, src_height, src_chroma_rows;
+    unsigned int dst_width = is_mplane ? fmt->fmt.pix_mp.width : fmt->fmt.pix.width;
+    unsigned int dst_height = is_mplane ? fmt->fmt.pix_mp.height : fmt->fmt.pix.height;
+    uint32_t dst_sizeimage = is_mplane ? fmt->fmt.pix_mp.plane_fmt[0].sizeimage : fmt->fmt.pix.sizeimage;
+    unsigned int dst_chroma_rows;
+    size_t src_chroma_width, dst_chroma_width;
+    size_t dst_stride, luma_size, image_size;
+    unsigned int y;
+    int ret;
+
+    if (out->num_planes != 1 ||
+        frame->format != (pixel_format == V4L2_PIX_FMT_NV12 ?
+                         AV_PIX_FMT_NV12 : AV_PIX_FMT_NV21) ||
+        frame->width <= 0 || frame->height <= 0 ||
+        frame->width != out->context->width ||
+        frame->height != out->context->height)
+        return AVERROR(EINVAL);
+
+    src_width = frame->width;
+    src_height = frame->height;
+    if (!dst_width || !dst_height || src_width > dst_width ||
+        src_height > dst_height)
+        return AVERROR(EINVAL);
+
+    src_chroma_width = (size_t)src_width + (src_width & 1);
+    dst_chroma_width = (size_t)dst_width + (dst_width & 1);
+    src_chroma_rows = (src_height >> 1) + (src_height & 1);
+    dst_chroma_rows = (dst_height >> 1) + (dst_height & 1);
+    if (!dst || out->plane_info[0].bytesperline <= 0)
+        return AVERROR(EINVAL);
+    dst_stride = out->plane_info[0].bytesperline;
+    if (dst_stride < dst_width || dst_stride < dst_chroma_width ||
+        dst_height > SIZE_MAX / dst_stride)
+        return AVERROR(EINVAL);
+
+    luma_size = dst_stride * dst_height;
+    if (dst_chroma_rows > (SIZE_MAX - luma_size) / dst_stride)
+        return AVERROR(EINVAL);
+    image_size = luma_size + dst_stride * dst_chroma_rows;
+    if (out->plane_info[0].length > UINT32_MAX)
+        return AVERROR(EINVAL);
+    if (dst_sizeimage < image_size ||
+        dst_sizeimage > out->plane_info[0].length)
+        return AVERROR(ENOSPC);
+
+    ret = v4l2_frame_plane_bounds(frame, 0, src_width, src_height);
+    if (ret < 0)
+        return ret;
+    ret = v4l2_frame_plane_bounds(frame, 1, src_chroma_width,
+                                  src_chroma_rows);
+    if (ret < 0)
+        return ret;
+
+    memset(dst, 0, dst_sizeimage);
+    for (y = 0; y < src_height; y++)
+        memcpy(dst + y * dst_stride,
+               frame->data[0] + (ptrdiff_t)y * frame->linesize[0],
+               src_width);
+    dst += luma_size;
+    for (y = 0; y < src_chroma_rows; y++)
+        memcpy(dst + y * dst_stride,
+               frame->data[1] + (ptrdiff_t)y * frame->linesize[1],
+               src_chroma_width);
+
+    if (is_mplane) {
+        out->planes[0].data_offset = 0;
+        out->planes[0].bytesused = dst_sizeimage;
+        out->planes[0].length = out->plane_info[0].length;
+    } else {
+        out->buf.bytesused = dst_sizeimage;
+        out->buf.length = out->plane_info[0].length;
+    }
     return 0;
 }
 
@@ -338,6 +565,7 @@ static int v4l2_buffer_buf_to_swframe(AVFrame *frame, V4L2Buffer *avbuf)
     switch (avbuf->context->av_pix_fmt) {
     case AV_PIX_FMT_NV12:
     case AV_PIX_FMT_NV21:
+    case AV_PIX_FMT_P010LE:
         if (avbuf->num_planes > 1)
             break;
         frame->linesize[1] = avbuf->plane_info[0].bytesperline;
@@ -360,15 +588,166 @@ static int v4l2_buffer_buf_to_swframe(AVFrame *frame, V4L2Buffer *avbuf)
     return 0;
 }
 
+/* JPEG's single-plane queues contain all image planes at the negotiated
+ * pitch. AVFrame padding and separate plane allocations are not DMA layout. */
+static int v4l2_buffer_jpeg_swframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
+{
+    const struct v4l2_pix_format *pix = &out->context->format.fmt.pix;
+    int row_bytes[4];
+    ptrdiff_t src_stride[4], dst_stride[4];
+    size_t src_size[4], dst_size[4], size = 0, offset = 0;
+    uint8_t *dst = out->plane_info[0].mm_addr;
+    int i, ret, padded = 0;
+
+    if (out->num_planes != 1 || !dst || frame->format != out->context->av_pix_fmt ||
+        frame->width != pix->width || frame->height != pix->height ||
+        frame->width <= 0 || frame->height <= 0 || !pix->bytesperline)
+        return AVERROR(EINVAL);
+
+    ret = av_image_fill_linesizes(row_bytes, frame->format, frame->width);
+    if (ret < 0)
+        return ret;
+    if (row_bytes[0] <= 0)
+        return AVERROR(EINVAL);
+    for (i = 0; i < 4; i++) {
+        uint64_t stride = (uint64_t)row_bytes[i] * pix->bytesperline;
+
+        if (stride % row_bytes[0] || stride / row_bytes[0] > PTRDIFF_MAX)
+            return AVERROR(EINVAL);
+        src_stride[i] = row_bytes[i];
+        dst_stride[i] = stride / row_bytes[0];
+    }
+    ret = av_image_fill_plane_sizes(src_size, frame->format, frame->height, src_stride);
+    if (ret < 0)
+        return ret;
+    ret = av_image_fill_plane_sizes(dst_size, frame->format, pix->height, dst_stride);
+    if (ret < 0)
+        return ret;
+    for (i = 0; i < 4 && row_bytes[i]; i++) {
+        unsigned int rows = src_size[i] / row_bytes[i];
+
+        if (dst_stride[i] < row_bytes[i] || dst_size[i] > SIZE_MAX - size)
+            return AVERROR(EINVAL);
+        ret = v4l2_frame_plane_bounds(frame, i, row_bytes[i], rows);
+        if (ret < 0)
+            return ret;
+        size += dst_size[i];
+        padded |= dst_stride[i] != row_bytes[i];
+    }
+    if (size > pix->sizeimage || pix->sizeimage > out->plane_info[0].length)
+        return AVERROR(ENOSPC);
+    if (padded || size != pix->sizeimage)
+        memset(dst, 0, pix->sizeimage);
+    for (i = 0; i < 4 && row_bytes[i]; i++) {
+        unsigned int rows = src_size[i] / row_bytes[i];
+
+        for (unsigned int row = 0; row < rows; row++)
+            memcpy(dst + offset + (size_t)row * dst_stride[i],
+                   frame->data[i] + (ptrdiff_t)row * frame->linesize[i], row_bytes[i]);
+        offset += dst_size[i];
+    }
+    out->buf.bytesused = pix->sizeimage;
+    out->buf.length = out->plane_info[0].length;
+    return 0;
+}
+
+static int v4l2_buffer_swframe_packed422_to_buf(const AVFrame *frame, V4L2Buffer *out,
+                                             uint32_t pixel_format)
+{
+    const struct v4l2_format *fmt = &out->context->format;
+    const bool mplane = V4L2_TYPE_IS_MULTIPLANAR(fmt->type);
+    unsigned int width = mplane ? fmt->fmt.pix_mp.width : fmt->fmt.pix.width;
+    unsigned int height = mplane ? fmt->fmt.pix_mp.height : fmt->fmt.pix.height;
+    unsigned int stride = mplane ? fmt->fmt.pix_mp.plane_fmt[0].bytesperline :
+                                  fmt->fmt.pix.bytesperline;
+    size_t capacity = mplane ? fmt->fmt.pix_mp.plane_fmt[0].sizeimage :
+                              fmt->fmt.pix.sizeimage;
+    size_t size = (size_t)stride * height;
+    uint8_t *dst = out->plane_info[0].mm_addr;
+    int row_bytes, ret;
+
+    if (out->num_planes != 1 || frame->width <= 0 || frame->height <= 0 ||
+        frame->width > width || frame->height > height ||
+        frame->format != ff_v4l2_format_v4l2_to_avfmt(pixel_format, AV_CODEC_ID_RAWVIDEO))
+        return AVERROR(EINVAL);
+    row_bytes = av_image_get_linesize(frame->format, frame->width, 0);
+    if (row_bytes < 0)
+        return row_bytes;
+    ret = v4l2_frame_plane_bounds(frame, 0, row_bytes, frame->height);
+    if (ret < 0)
+        return ret;
+    if (!dst || stride < row_bytes || size > capacity ||
+        size > out->plane_info[0].length)
+        return AVERROR(ENOSPC);
+    if (stride != row_bytes || height != frame->height)
+        memset(dst, 0, size);
+    for (unsigned int row = 0; row < frame->height; row++)
+        memcpy(dst + (size_t)row * stride,
+               frame->data[0] + (ptrdiff_t)row * frame->linesize[0], row_bytes);
+    if (mplane) {
+        out->planes[0].data_offset = 0;
+        out->planes[0].bytesused = size;
+    } else {
+        out->buf.bytesused = size;
+    }
+    return 0;
+}
+
 static int v4l2_buffer_swframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
 {
     int i, ret;
     struct v4l2_format fmt = out->context->format;
-    int pixel_format = V4L2_TYPE_IS_MULTIPLANAR(fmt.type) ?
-                       fmt.fmt.pix_mp.pixelformat : fmt.fmt.pix.pixelformat;
+    uint32_t pixel_format = V4L2_TYPE_IS_MULTIPLANAR(fmt.type) ?
+                            fmt.fmt.pix_mp.pixelformat : fmt.fmt.pix.pixelformat;
     int height       = V4L2_TYPE_IS_MULTIPLANAR(fmt.type) ?
                        fmt.fmt.pix_mp.height : fmt.fmt.pix.height;
     int is_planar_format = 0;
+
+    if (!V4L2_TYPE_IS_MULTIPLANAR(fmt.type) &&
+        buf_to_m2mctx(out)->avctx->codec_id == AV_CODEC_ID_MJPEG)
+        return v4l2_buffer_jpeg_swframe_to_buf(frame, out);
+
+    if (pixel_format == V4L2_PIX_FMT_YUYV || pixel_format == V4L2_PIX_FMT_YVYU ||
+        pixel_format == V4L2_PIX_FMT_UYVY)
+        return v4l2_buffer_swframe_packed422_to_buf(frame, out, pixel_format);
+
+    if ((pixel_format == V4L2_PIX_FMT_NV12 ||
+         pixel_format == V4L2_PIX_FMT_NV21) &&
+        out->num_planes == 1)
+        return v4l2_buffer_swframe_nv12_to_buf(frame, out, pixel_format);
+    if (pixel_format == V4L2_PIX_FMT_NV12M ||
+        pixel_format == V4L2_PIX_FMT_NV21M) {
+        const struct v4l2_pix_format_mplane *pix = &fmt.fmt.pix_mp;
+
+        if (out->num_planes != 2 || frame->width <= 0 || frame->height <= 0 ||
+            frame->width > pix->width || frame->height > pix->height ||
+            frame->format != (pixel_format == V4L2_PIX_FMT_NV12M ?
+                              AV_PIX_FMT_NV12 : AV_PIX_FMT_NV21))
+            return AVERROR(EINVAL);
+        for (i = 0; i < 2; i++) {
+            unsigned int rows = i ? AV_CEIL_RSHIFT(frame->height, 1) : frame->height;
+            unsigned int dst_rows = i ? AV_CEIL_RSHIFT(pix->height, 1) : pix->height;
+            unsigned int width = i ? FFALIGN(frame->width, 2) : frame->width;
+            unsigned int stride = pix->plane_fmt[i].bytesperline;
+            size_t size = (size_t)stride * dst_rows;
+            uint8_t *dst = out->plane_info[i].mm_addr;
+
+            ret = v4l2_frame_plane_bounds(frame, i, width, rows);
+            if (ret < 0)
+                return ret;
+            if (!dst || stride < width || size > out->plane_info[i].length ||
+                size > pix->plane_fmt[i].sizeimage)
+                return AVERROR(ENOSPC);
+            if (stride != width || dst_rows != rows)
+                memset(dst, 0, size);
+            for (unsigned int row = 0; row < rows; row++)
+                memcpy(dst + (size_t)row * stride,
+                       frame->data[i] + (ptrdiff_t)row * frame->linesize[i], width);
+            out->planes[i].data_offset = 0;
+            out->planes[i].bytesused = size;
+        }
+        return 0;
+    }
 
     switch (pixel_format) {
     case V4L2_PIX_FMT_YUV420M:
@@ -397,17 +776,26 @@ static int v4l2_buffer_swframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
     if (!is_planar_format) {
         const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(frame->format);
         int planes_nb = 0;
-        int offset = 0;
+        size_t offset = 0;
+
+        if (!desc || height <= 0)
+            return AVERROR(EINVAL);
 
         for (i = 0; i < desc->nb_components; i++)
             planes_nb = FFMAX(planes_nb, desc->comp[i].plane + 1);
 
         for (i = 0; i < planes_nb; i++) {
-            int size, h = height;
+            size_t size;
+            int h = height;
             if (i == 1 || i == 2) {
                 h = AV_CEIL_RSHIFT(h, desc->log2_chroma_h);
             }
-            size = frame->linesize[i] * h;
+            if (!frame->data[i] || frame->linesize[i] <= 0 ||
+                h > SIZE_MAX / frame->linesize[i])
+                return AVERROR(EINVAL);
+            size = (size_t)frame->linesize[i] * h;
+            if (size > SIZE_MAX - offset)
+                return AVERROR(EINVAL);
             ret = v4l2_bufref_to_buf(out, 0, frame->data[i], size, offset);
             if (ret)
                 return ret;
@@ -425,6 +813,145 @@ static int v4l2_buffer_swframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
     return 0;
 }
 
+static int v4l2_buffer_drmframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
+{
+    const AVDRMFrameDescriptor *desc;
+    const AVDRMLayerDescriptor *layer;
+    const AVDRMObjectDescriptor *object;
+    const struct v4l2_pix_format *pix = NULL;
+    const struct v4l2_pix_format_mplane *pix_mp = NULL;
+    AVFrame *hold;
+    size_t y_size, c_size;
+    unsigned int i;
+    int ret;
+    bool mplane = V4L2_TYPE_IS_MULTIPLANAR(out->buf.type);
+    const uint32_t fourcc = v4l2_format_fourcc(&out->context->format);
+    const bool nv21 = fourcc == V4L2_PIX_FMT_NV21 || fourcc == V4L2_PIX_FMT_NV21M;
+
+    if (frame->format != AV_PIX_FMT_DRM_PRIME ||
+        v4l2_context_memory(out->context) != V4L2_MEMORY_DMABUF ||
+        !frame->data[0]) {
+        av_log(logger(out), AV_LOG_DEBUG,
+               "v4l2: DRM import rejected by frame/memory precondition\n");
+        return AVERROR(EINVAL);
+    }
+
+    if (frame->hw_frames_ctx) {
+        AVHWFramesContext *frames =
+            (AVHWFramesContext *)frame->hw_frames_ctx->data;
+
+        if (frames->device_ctx &&
+            frames->device_ctx->type == AV_HWDEVICE_TYPE_V4L2REQUEST) {
+            const AVV4L2RequestFrameDescriptor *request_desc =
+                (const AVV4L2RequestFrameDescriptor *)frame->data[0];
+
+            if (request_desc->wait) {
+                ret = request_desc->wait(request_desc->wait_opaque);
+                if (ret < 0)
+                    return ret;
+            }
+        }
+    }
+
+    desc = (const AVDRMFrameDescriptor *)frame->data[0];
+    if (desc->nb_objects != 1 || desc->nb_layers != 1)
+        return AVERROR(EINVAL);
+    layer = &desc->layers[0];
+    object = &desc->objects[0];
+    /* Chroma byte order must match the negotiated format; both are linear. */
+    if (layer->format != (nv21 ? MKTAG('N', 'V', '2', '1') : MKTAG('N', 'V', '1', '2')) ||
+        layer->nb_planes != 2 ||
+        object->fd < 0 || object->format_modifier != 0 ||
+        layer->planes[0].object_index != 0 ||
+        layer->planes[1].object_index != 0 ||
+        layer->planes[0].pitch != layer->planes[1].pitch) {
+        av_log(logger(out), AV_LOG_DEBUG,
+               "v4l2: DRM descriptor layout rejected\n");
+        return AVERROR(EINVAL);
+    }
+
+    if (mplane) {
+        if (out->num_planes != 2) {
+            av_log(logger(out), AV_LOG_ERROR,
+                   "DRM fail: out->num_planes=%d != 2\n", out->num_planes);
+            return AVERROR(EINVAL);
+        }
+        if (fourcc != (nv21 ? V4L2_PIX_FMT_NV21M : V4L2_PIX_FMT_NV12M)) {
+            av_log(logger(out), AV_LOG_ERROR,
+                   "DRM import requires matching NV12M/NV21M queues\n");
+            return AVERROR(EINVAL);
+        }
+        pix_mp = &out->context->format.fmt.pix_mp;
+        if (pix_mp->plane_fmt[0].bytesperline <= 0 ||
+            pix_mp->plane_fmt[1].bytesperline != pix_mp->plane_fmt[0].bytesperline) {
+            av_log(logger(out), AV_LOG_ERROR,
+                   "DRM fail: plane bytesperline %d / %d\n",
+                   pix_mp->plane_fmt[0].bytesperline,
+                   pix_mp->plane_fmt[1].bytesperline);
+            return AVERROR(EINVAL);
+        }
+        y_size = pix_mp->plane_fmt[0].sizeimage;
+        c_size = pix_mp->plane_fmt[1].sizeimage;
+        if (layer->planes[0].pitch != pix_mp->plane_fmt[0].bytesperline ||
+            layer->planes[1].pitch != pix_mp->plane_fmt[1].bytesperline ||
+            object->size > UINT32_MAX) {
+            av_log(logger(out), AV_LOG_ERROR,
+                   "DRM fail: pitch layer %td/%td vs v4l %d/%d or size %zu\n",
+                   layer->planes[0].pitch, layer->planes[1].pitch,
+                   pix_mp->plane_fmt[0].bytesperline,
+                   pix_mp->plane_fmt[1].bytesperline, object->size);
+            return AVERROR(EINVAL);
+        }
+    } else {
+        if (out->num_planes != 1)
+            return AVERROR(EINVAL);
+        pix = &out->context->format.fmt.pix;
+        if (fourcc != (nv21 ? V4L2_PIX_FMT_NV21 : V4L2_PIX_FMT_NV12))
+            return AVERROR(EINVAL);
+        y_size = (size_t)pix->bytesperline * pix->height;
+        c_size = (size_t)pix->bytesperline * ((pix->height + 1) / 2);
+        if (layer->planes[0].offset != 0 ||
+            layer->planes[1].offset !=
+                (uint64_t)pix->bytesperline * pix->height ||
+            layer->planes[0].pitch != (unsigned int)pix->bytesperline ||
+            layer->planes[1].pitch != (unsigned int)pix->bytesperline ||
+            object->size < y_size + c_size ||
+            object->size > UINT32_MAX)
+            return AVERROR(EINVAL);
+    }
+
+    if (object->size < y_size || object->size < c_size ||
+        layer->planes[0].offset > object->size - y_size ||
+        layer->planes[1].offset > object->size - c_size) {
+        av_log(logger(out), AV_LOG_ERROR,
+               "DRM fail: bounds obj_size=%zu y_size=%zu c_size=%zu y_off=%#"PRIx64" c_off=%#"PRIx64"\n",
+               object->size, y_size, c_size, layer->planes[0].offset, layer->planes[1].offset);
+        return AVERROR(EINVAL);
+    }
+
+    hold = av_frame_clone(frame);
+    if (!hold)
+        return AVERROR(ENOMEM);
+    av_frame_free(&out->imported_frame);
+    out->imported_frame = hold;
+
+    if (mplane) {
+        for (i = 0; i < 2; i++) {
+            out->planes[i].m.fd = object->fd;
+            out->planes[i].data_offset = layer->planes[i].offset;
+            out->planes[i].bytesused = layer->planes[i].offset + (i ? c_size : y_size);
+            out->planes[i].length = object->size;
+        }
+        out->buf.length = 2;
+        out->buf.m.planes = out->planes;
+    } else {
+        out->buf.m.fd = object->fd;
+        out->buf.length = object->size;
+        out->buf.bytesused = y_size + c_size;
+    }
+    return 0;
+}
+
 /******************************************************************************
  *
  *              V4L2Buffer interface
@@ -434,6 +961,9 @@ static int v4l2_buffer_swframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
 int ff_v4l2_buffer_avframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
 {
     v4l2_set_pts(out, frame->pts);
+
+    if (frame->format == AV_PIX_FMT_DRM_PRIME)
+        return v4l2_buffer_drmframe_to_buf(frame, out);
 
     return v4l2_buffer_swframe_to_buf(frame, out);
 }
@@ -464,6 +994,16 @@ int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *avbuf)
     frame->height = avbuf->context->height;
     frame->width = avbuf->context->width;
     frame->sample_aspect_ratio = avbuf->context->sample_aspect_ratio;
+    /* Read current decoder controls after source changes; never cache them. */
+    if (avbuf->context == &buf_to_m2mctx(avbuf)->capture &&
+        avbuf->context->av_codec_id == AV_CODEC_ID_RAWVIDEO &&
+        buf_to_m2mctx(avbuf)->output.av_codec_id != AV_CODEC_ID_RAWVIDEO) {
+        ret = v4l2_get_hdr_metadata(frame, avbuf);
+        if (ret < 0) {
+            av_frame_unref(frame);
+            return ret;
+        }
+    }
 
     /* 3. report errors upstream */
     if (avbuf->buf.flags & V4L2_BUF_FLAG_ERROR) {
@@ -476,34 +1016,122 @@ int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *avbuf)
 
 int ff_v4l2_buffer_buf_to_avpkt(AVPacket *pkt, V4L2Buffer *avbuf)
 {
+    const uint8_t *data = avbuf->plane_info[0].mm_addr;
+    unsigned int bytesused = V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type) ?
+                             avbuf->planes[0].bytesused : avbuf->buf.bytesused;
+    unsigned int offset = avbuf->planes[0].data_offset;
     int ret;
 
     av_packet_unref(pkt);
-    ret = v4l2_buf_to_bufref(avbuf, 0, &pkt->buf);
-    if (ret)
-        return ret;
-
-    pkt->size = V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type) ? avbuf->buf.m.planes[0].bytesused : avbuf->buf.bytesused;
-    pkt->data = pkt->buf->data;
-
-    if (avbuf->buf.flags & V4L2_BUF_FLAG_KEYFRAME)
-        pkt->flags |= AV_PKT_FLAG_KEY;
-
-    if (avbuf->buf.flags & V4L2_BUF_FLAG_ERROR) {
-        av_log(logger(avbuf), AV_LOG_ERROR, "%s driver encode error\n", avbuf->context->name);
-        pkt->flags |= AV_PKT_FLAG_CORRUPT;
+    if (offset > bytesused ||
+        bytesused > avbuf->plane_info[0].length) {
+        ret = AVERROR_INVALIDDATA;
+        goto done;
     }
 
+    /*
+     * A muxer can retain packets longer than this finite CAPTURE queue.
+     * Own the compressed payload and promptly recycle its DMA buffer;
+     * raw pixel DMA-BUF ownership is unchanged.
+     */
+    ret = av_new_packet(pkt, bytesused - offset);
+    if (ret < 0)
+        goto done;
+    memcpy(pkt->data, data + offset, pkt->size);
+    if (avbuf->buf.flags & V4L2_BUF_FLAG_KEYFRAME)
+        pkt->flags |= AV_PKT_FLAG_KEY;
+    if (avbuf->buf.flags & V4L2_BUF_FLAG_ERROR) {
+        av_log(logger(avbuf), AV_LOG_ERROR, "%s driver encode error\n",
+               avbuf->context->name);
+        pkt->flags |= AV_PKT_FLAG_CORRUPT;
+    }
     pkt->dts = pkt->pts = v4l2_get_pts(avbuf);
+done:
+    if (avbuf->context->streamon && !avbuf->context->done) {
+        int queued = ff_v4l2_buffer_enqueue(avbuf);
 
-    return 0;
+        if (!ret && queued < 0) {
+            av_packet_unref(pkt);
+            ret = queued;
+        }
+    }
+    return ret;
+}
+
+static int v4l2_buffer_histb_rv30_to_buf(const AVPacket *pkt, V4L2Buffer *out)
+{
+    enum { RV30_PREFIX_SIZE = 1 + 8 * 8, RV30_MAX_PACKET = 0x2fffff };
+    const V4L2Context *ctx = out->context;
+    AVCodecContext *avctx = logger(out);
+    const uint8_t *extra = avctx->extradata;
+    uint8_t *dst = out->plane_info[0].mm_addr;
+    uint32_t sizeimage = V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ?
+                         ctx->format.fmt.pix_mp.plane_fmt[0].sizeimage :
+                         ctx->format.fmt.pix.sizeimage;
+    unsigned int width = ctx->width, height = ctx->height;
+    unsigned int max_rpr;
+    size_t bytes;
+
+    if (!pkt->data || pkt->size < 10)
+        return AVERROR_INVALIDDATA;
+
+    bytes = (size_t)pkt->size + RV30_PREFIX_SIZE;
+    if (bytes > RV30_MAX_PACKET || bytes > sizeimage ||
+        bytes > out->plane_info[0].length) {
+        av_log(avctx, AV_LOG_ERROR,
+               "HR30 packet with prefix (%zu bytes) exceeds OUTPUT capacity\n",
+               bytes);
+        return AVERROR(ENOSPC);
+    }
+    if (!out->num_planes || !dst)
+        return AVERROR(EINVAL);
+
+    if (!extra || avctx->extradata_size < 8)
+        goto invalid_metadata;
+    max_rpr = extra[1] & 7;
+    if (avctx->extradata_size < 8 + 2 * (int)max_rpr ||
+        width < 48 || width > 8192 || height < 48 || height > 8192)
+        goto invalid_metadata;
+
+    /* Use the initial coded dimensions, not the changing CAPTURE geometry. */
+    dst[0] = max_rpr + 1;
+    AV_WL32(dst + 1, width);
+    AV_WL32(dst + 5, height);
+    for (unsigned int i = 1; i <= max_rpr; i++) {
+        width  = 4 * extra[6 + 2 * i];
+        height = 4 * extra[7 + 2 * i];
+        if (width < 48 || height < 48)
+            goto invalid_metadata;
+        AV_WL32(dst + 1 + 8 * i, width);
+        AV_WL32(dst + 5 + 8 * i, height);
+    }
+    memset(dst + 1 + 8 * (max_rpr + 1), 0, 8 * (7 - max_rpr));
+
+    /* The slice table and payload are consumed as-is by the driver. */
+    return v4l2_bufref_to_buf(out, 0, pkt->data, pkt->size, RV30_PREFIX_SIZE);
+
+invalid_metadata:
+    av_log(avctx, AV_LOG_ERROR, "Invalid HR30 size table metadata\n");
+    return AVERROR_INVALIDDATA;
 }
 
 int ff_v4l2_buffer_avpkt_to_buf(const AVPacket *pkt, V4L2Buffer *out)
 {
     int ret;
 
-    ret = v4l2_bufref_to_buf(out, 0, pkt->data, pkt->size, 0);
+    if (out->context->av_codec_id == AV_CODEC_ID_RV30 &&
+        V4L2_TYPE_IS_OUTPUT(out->context->type) &&
+        v4l2_format_fourcc(&out->context->format) == V4L2_PIX_FMT_HISTB_RV30) {
+        ret = v4l2_buffer_histb_rv30_to_buf(pkt, out);
+    } else {
+        if (pkt->size < 0 || pkt->size > out->plane_info[0].length) {
+            av_log(logger(out), AV_LOG_ERROR,
+                   "compressed packet size %d exceeds output buffer size %zu\n",
+                   pkt->size, out->plane_info[0].length);
+            return AVERROR(ENOSPC);
+        }
+        ret = v4l2_bufref_to_buf(out, 0, pkt->data, pkt->size, 0);
+    }
     if (ret)
         return ret;
 
@@ -520,13 +1148,28 @@ int ff_v4l2_buffer_initialize(V4L2Buffer* avbuf, int index)
     V4L2Context *ctx = avbuf->context;
     int ret, i;
 
-    avbuf->buf.memory = V4L2_MEMORY_MMAP;
+    atomic_init(&avbuf->status, V4L2BUF_AVAILABLE);
+    avbuf->buf.memory = v4l2_context_memory(ctx);
     avbuf->buf.type = ctx->type;
     avbuf->buf.index = index;
 
     if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
         avbuf->buf.length = VIDEO_MAX_PLANES;
         avbuf->buf.m.planes = avbuf->planes;
+    }
+
+    if (avbuf->buf.memory == V4L2_MEMORY_DMABUF) {
+        if (!V4L2_TYPE_IS_OUTPUT(ctx->type))
+            return AVERROR(EINVAL);
+        if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
+            avbuf->num_planes = ctx->format.fmt.pix_mp.num_planes;
+            avbuf->buf.length = avbuf->num_planes;
+            avbuf->buf.m.planes = avbuf->planes;
+        } else {
+            avbuf->num_planes = 1;
+        }
+        avbuf->status = V4L2BUF_AVAILABLE;
+        return 0;
     }
 
     ret = ioctl(buf_to_m2mctx(avbuf)->fd, VIDIOC_QUERYBUF, &avbuf->buf);
@@ -561,8 +1204,10 @@ int ff_v4l2_buffer_initialize(V4L2Buffer* avbuf, int index)
                                           buf_to_m2mctx(avbuf)->fd, avbuf->buf.m.offset);
         }
 
-        if (avbuf->plane_info[i].mm_addr == MAP_FAILED)
+        if (avbuf->plane_info[i].mm_addr == MAP_FAILED) {
+            avbuf->plane_info[i].mm_addr = NULL;
             return AVERROR(ENOMEM);
+        }
     }
 
     avbuf->status = V4L2BUF_AVAILABLE;
@@ -575,8 +1220,7 @@ int ff_v4l2_buffer_initialize(V4L2Buffer* avbuf, int index)
         avbuf->buf.length   = avbuf->num_planes;
 
     } else {
-        avbuf->buf.bytesused = avbuf->planes[0].bytesused;
-        avbuf->buf.length    = avbuf->planes[0].length;
+        avbuf->buf.bytesused = 0;
     }
 
     return ff_v4l2_buffer_enqueue(avbuf);
@@ -587,11 +1231,12 @@ int ff_v4l2_buffer_enqueue(V4L2Buffer* avbuf)
     int ret;
 
     avbuf->buf.flags = avbuf->flags;
-
     ret = ioctl(buf_to_m2mctx(avbuf)->fd, VIDIOC_QBUF, &avbuf->buf);
-    if (ret < 0)
+    if (ret < 0) {
+        av_log(logger(avbuf), AV_LOG_ERROR,
+               "VIDIOC_QBUF failed: errno=%d (%s)\n", errno, av_err2str(AVERROR(errno)));
         return AVERROR(errno);
-
+    }
     avbuf->status = V4L2BUF_IN_DRIVER;
 
     return 0;

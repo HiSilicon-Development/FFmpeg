@@ -25,11 +25,28 @@
 #define AVCODEC_V4L2_FMT_H
 
 #include <stdint.h>
+#include <linux/videodev2.h>
 #include "libavutil/pixfmt.h"
 #include "codec_id.h"
 
+/* Private compressed OUTPUT ABI; usable with older userspace headers. */
+#ifndef V4L2_PIX_FMT_HISTB_RV30
+#define V4L2_PIX_FMT_HISTB_RV30 v4l2_fourcc('H', 'R', '3', '0')
+#endif
+
+/* Transfer-function extension shared with the MSO9385 kernel UAPI. */
+#ifndef V4L2_XFER_FUNC_ARIB_STD_B67
+#define V4L2_XFER_FUNC_ARIB_STD_B67 8
+#endif
+
+static inline uint32_t v4l2_format_fourcc(const struct v4l2_format *fmt)
+{
+    return V4L2_TYPE_IS_MULTIPLANAR(fmt->type) ?
+           fmt->fmt.pix_mp.pixelformat : fmt->fmt.pix.pixelformat;
+}
+
 enum AVPixelFormat ff_v4l2_format_v4l2_to_avfmt(uint32_t v4l2_fmt, enum AVCodecID avcodec);
-uint32_t ff_v4l2_format_avcodec_to_v4l2(enum AVCodecID avcodec);
+enum AVCodecID ff_v4l2_format_v4l2_to_avcodec(uint32_t v4l2_fmt);
 uint32_t ff_v4l2_format_avfmt_to_v4l2(enum AVPixelFormat avfmt);
 
 #endif /* AVCODEC_V4L2_FMT_H*/

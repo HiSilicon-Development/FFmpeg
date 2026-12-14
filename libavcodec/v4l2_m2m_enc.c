@@ -21,7 +21,13 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include "config.h"
+
+#include <stdlib.h>
 #include <linux/videodev2.h>
+#if HAVE_LINUX_HISTB_VENC_H
+#include <linux/histb-venc.h>
+#endif
 #include <sys/ioctl.h>
 #include <search.h>
 #include "encode.h"
@@ -29,8 +35,10 @@
 #include "libavutil/pixdesc.h"
 #include "libavutil/pixfmt.h"
 #include "libavutil/opt.h"
+#include "libavutil/hwcontext_v4l2request.h"
 #include "codec_internal.h"
 #include "profiles.h"
+#include "hwconfig.h"
 #include "v4l2_context.h"
 #include "v4l2_m2m.h"
 #include "v4l2_fmt.h"
@@ -38,7 +46,7 @@
 #define MPEG_CID(x) V4L2_CID_MPEG_VIDEO_##x
 #define MPEG_VIDEO(x) V4L2_MPEG_VIDEO_##x
 
-static inline void v4l2_set_timeperframe(V4L2m2mContext *s, unsigned int num, unsigned int den)
+static inline int v4l2_set_timeperframe(V4L2m2mContext *s, unsigned int num, unsigned int den)
 {
     struct v4l2_streamparm parm = { 0 };
 
@@ -46,29 +54,46 @@ static inline void v4l2_set_timeperframe(V4L2m2mContext *s, unsigned int num, un
     parm.parm.output.timeperframe.denominator = den;
     parm.parm.output.timeperframe.numerator = num;
 
-    if (ioctl(s->fd, VIDIOC_S_PARM, &parm) < 0)
-        av_log(s->avctx, AV_LOG_WARNING, "Failed to set timeperframe");
+    if (ioctl(s->fd, VIDIOC_S_PARM, &parm) < 0) {
+        int ret = AVERROR(errno);
+
+        av_log(s->avctx, AV_LOG_ERROR,
+               "Failed to set timeperframe: %s\n", strerror(errno));
+        return ret;
+    }
+
+    return 0;
 }
 
-static inline void v4l2_set_ext_ctrl(V4L2m2mContext *s, unsigned int id, signed int value, const char *name, int log_warning)
+static int v4l2_set_ext_ctrls(V4L2m2mContext *s, struct v4l2_ext_control *controls,
+                              unsigned int count, const char *name, int log_warning)
 {
-    struct v4l2_ext_controls ctrls = { { 0 } };
-    struct v4l2_ext_control ctrl = { 0 };
+    struct v4l2_ext_controls ctrls = {
+        .ctrl_class = V4L2_CTRL_CLASS_MPEG,
+        .controls = controls,
+        .count = count,
+    };
 
-    /* set ctrls */
-    ctrls.ctrl_class = V4L2_CTRL_CLASS_MPEG;
-    ctrls.controls = &ctrl;
-    ctrls.count = 1;
+    if (ioctl(s->fd, VIDIOC_S_EXT_CTRLS, &ctrls) < 0) {
+        int ret = AVERROR(errno);
 
-    /* set ctrl*/
-    ctrl.value = value;
-    ctrl.id = id;
-
-    if (ioctl(s->fd, VIDIOC_S_EXT_CTRLS, &ctrls) < 0)
-        av_log(s->avctx, log_warning || errno != EINVAL ? AV_LOG_WARNING : AV_LOG_DEBUG,
-               "Failed to set %s: %s\n", name, strerror(errno));
+        av_log(s->avctx, log_warning || ret != AVERROR(EINVAL) ? AV_LOG_WARNING : AV_LOG_DEBUG,
+               "Failed to set %s: %s\n", name, av_err2str(ret));
+        return ret;
+    }
+    if (count == 1)
+        av_log(s->avctx, AV_LOG_DEBUG, "Encoder: %s = %d\n", name, controls[0].value);
     else
-        av_log(s->avctx, AV_LOG_DEBUG, "Encoder: %s = %d\n", name, value);
+        av_log(s->avctx, AV_LOG_DEBUG, "Encoder: set %s\n", name);
+    return 0;
+}
+
+static inline int v4l2_set_ext_ctrl(V4L2m2mContext *s, unsigned int id, int value,
+                                   const char *name, int log_warning)
+{
+    struct v4l2_ext_control control = { .id = id, .value = value };
+
+    return v4l2_set_ext_ctrls(s, &control, 1, name, log_warning);
 }
 
 static inline int v4l2_get_ext_ctrl(V4L2m2mContext *s, unsigned int id, signed int *value, const char *name, int log_warning)
@@ -97,7 +122,7 @@ static inline int v4l2_get_ext_ctrl(V4L2m2mContext *s, unsigned int id, signed i
     return 0;
 }
 
-static inline unsigned int v4l2_h264_profile_from_ff(int p)
+static int v4l2_h264_profile_from_ff(int p)
 {
     static const struct h264_profile  {
         unsigned int ffmpeg_val;
@@ -121,7 +146,131 @@ static inline unsigned int v4l2_h264_profile_from_ff(int p)
         if (profile[i].ffmpeg_val == p)
             return profile[i].v4l2_val;
     }
-    return AVERROR(ENOENT);
+    return AVERROR(EINVAL);
+}
+
+static int v4l2_set_level(V4L2m2mContext *s, unsigned int id, const char *name,
+                          const uint8_t *level_idcs, unsigned int count)
+{
+    int level = s->avctx->level;
+
+    if (level == AV_LEVEL_UNKNOWN)
+        return 0;
+
+    for (unsigned int i = 0; i < count; i++)
+        if (level == level_idcs[i])
+            return v4l2_set_ext_ctrl(s, id, i, name, 1);
+
+    av_log(s->avctx, AV_LOG_ERROR, "Invalid %s %d\n", name, level);
+    return AVERROR(EINVAL);
+}
+
+static int v4l2_set_h264_codec_controls(V4L2m2mContext *s)
+{
+    static const uint8_t level_idcs[] = {
+        [MPEG_VIDEO(H264_LEVEL_1_0)] = 10,
+        [MPEG_VIDEO(H264_LEVEL_1B)]  = 9,
+        [MPEG_VIDEO(H264_LEVEL_1_1)] = 11,
+        [MPEG_VIDEO(H264_LEVEL_1_2)] = 12,
+        [MPEG_VIDEO(H264_LEVEL_1_3)] = 13,
+        [MPEG_VIDEO(H264_LEVEL_2_0)] = 20,
+        [MPEG_VIDEO(H264_LEVEL_2_1)] = 21,
+        [MPEG_VIDEO(H264_LEVEL_2_2)] = 22,
+        [MPEG_VIDEO(H264_LEVEL_3_0)] = 30,
+        [MPEG_VIDEO(H264_LEVEL_3_1)] = 31,
+        [MPEG_VIDEO(H264_LEVEL_3_2)] = 32,
+        [MPEG_VIDEO(H264_LEVEL_4_0)] = 40,
+        [MPEG_VIDEO(H264_LEVEL_4_1)] = 41,
+        [MPEG_VIDEO(H264_LEVEL_4_2)] = 42,
+        [MPEG_VIDEO(H264_LEVEL_5_0)] = 50,
+        [MPEG_VIDEO(H264_LEVEL_5_1)] = 51,
+        [MPEG_VIDEO(H264_LEVEL_5_2)] = 52,
+        [MPEG_VIDEO(H264_LEVEL_6_0)] = 60,
+        [MPEG_VIDEO(H264_LEVEL_6_1)] = 61,
+        [MPEG_VIDEO(H264_LEVEL_6_2)] = 62,
+    };
+    AVCodecContext *avctx = s->avctx;
+    const V4L2m2mPriv *priv = s->priv;
+    struct v4l2_ext_control controls[2] = { 0 };
+    unsigned int count = 0;
+    const char *name = "H.264 profile";
+    int ret;
+
+    if (avctx->profile != AV_PROFILE_UNKNOWN) {
+        int profile = v4l2_h264_profile_from_ff(avctx->profile);
+
+        if (profile < 0) {
+            av_log(avctx, AV_LOG_ERROR, "Invalid or unmapped H.264 profile %d\n", avctx->profile);
+            return profile;
+        }
+        controls[count++] = (struct v4l2_ext_control) {
+            .id = MPEG_CID(H264_PROFILE), .value = profile,
+        };
+    }
+
+    /* MFE validates profile and entropy together and picks a default coder
+     * when the profile changes by itself. */
+    if (priv->coder >= 0) {
+        name = count ? "H.264 profile and entropy coder" : "H.264 entropy coder";
+        controls[count++] = (struct v4l2_ext_control) {
+            .id = MPEG_CID(H264_ENTROPY_MODE), .value = priv->coder,
+        };
+    }
+    if (count) {
+        ret = v4l2_set_ext_ctrls(s, controls, count, name, 1);
+        if (ret < 0)
+            return ret;
+    }
+
+    return v4l2_set_level(s, MPEG_CID(H264_LEVEL), "H.264 level",
+                          level_idcs, FF_ARRAY_ELEMS(level_idcs));
+}
+
+static int v4l2_set_hevc_codec_controls(V4L2m2mContext *s)
+{
+    AVCodecContext *avctx = s->avctx;
+#if defined(V4L2_CID_MPEG_VIDEO_HEVC_PROFILE) && defined(V4L2_CID_MPEG_VIDEO_HEVC_LEVEL)
+    static const uint8_t level_idcs[] = {
+        [MPEG_VIDEO(HEVC_LEVEL_1)]   = 30,
+        [MPEG_VIDEO(HEVC_LEVEL_2)]   = 60,
+        [MPEG_VIDEO(HEVC_LEVEL_2_1)] = 63,
+        [MPEG_VIDEO(HEVC_LEVEL_3)]   = 90,
+        [MPEG_VIDEO(HEVC_LEVEL_3_1)] = 93,
+        [MPEG_VIDEO(HEVC_LEVEL_4)]   = 120,
+        [MPEG_VIDEO(HEVC_LEVEL_4_1)] = 123,
+        [MPEG_VIDEO(HEVC_LEVEL_5)]   = 150,
+        [MPEG_VIDEO(HEVC_LEVEL_5_1)] = 153,
+        [MPEG_VIDEO(HEVC_LEVEL_5_2)] = 156,
+        [MPEG_VIDEO(HEVC_LEVEL_6)]   = 180,
+        [MPEG_VIDEO(HEVC_LEVEL_6_1)] = 183,
+        [MPEG_VIDEO(HEVC_LEVEL_6_2)] = 186,
+    };
+
+    if (avctx->profile != AV_PROFILE_UNKNOWN) {
+        int profile, ret;
+
+        switch (avctx->profile) {
+        case AV_PROFILE_HEVC_MAIN:               profile = MPEG_VIDEO(HEVC_PROFILE_MAIN);               break;
+        case AV_PROFILE_HEVC_MAIN_10:            profile = MPEG_VIDEO(HEVC_PROFILE_MAIN_10);            break;
+        case AV_PROFILE_HEVC_MAIN_STILL_PICTURE: profile = MPEG_VIDEO(HEVC_PROFILE_MAIN_STILL_PICTURE); break;
+        default:
+            av_log(avctx, AV_LOG_ERROR, "Invalid or unmapped HEVC profile %d\n", avctx->profile);
+            return AVERROR(EINVAL);
+        }
+        ret = v4l2_set_ext_ctrl(s, MPEG_CID(HEVC_PROFILE), profile, "HEVC profile", 1);
+        if (ret < 0)
+            return ret;
+    }
+
+    return v4l2_set_level(s, MPEG_CID(HEVC_LEVEL), "HEVC level",
+                          level_idcs, FF_ARRAY_ELEMS(level_idcs));
+#else
+    if (avctx->profile != AV_PROFILE_UNKNOWN || avctx->level != AV_LEVEL_UNKNOWN) {
+        av_log(avctx, AV_LOG_ERROR, "V4L2 headers lack HEVC profile and level controls\n");
+        return AVERROR(ENOSYS);
+    }
+    return 0;
+#endif
 }
 
 static inline int v4l2_mpeg4_profile_from_ff(int p)
@@ -171,9 +320,123 @@ static inline void v4l2_subscribe_eos_event(V4L2m2mContext *s)
                "the v4l2 driver does not support end of stream VIDIOC_SUBSCRIBE_EVENT\n");
 }
 
+static int v4l2_set_sar(V4L2m2mContext *s)
+{
+    AVRational sar = s->avctx->sample_aspect_ratio;
+    struct v4l2_queryctrl query = { .id = MPEG_CID(H264_VUI_SAR_ENABLE) };
+    struct v4l2_ext_control controls[4] = {
+        { .id = MPEG_CID(H264_VUI_EXT_SAR_WIDTH) },
+        { .id = MPEG_CID(H264_VUI_EXT_SAR_HEIGHT) },
+        { .id = MPEG_CID(H264_VUI_SAR_IDC),
+          .value = MPEG_VIDEO(H264_VUI_SAR_IDC_EXTENDED) },
+        { .id = MPEG_CID(H264_VUI_SAR_ENABLE), .value = 1 },
+    };
+    struct v4l2_ext_controls ctrls = {
+        .ctrl_class = V4L2_CTRL_CLASS_MPEG,
+        .count = FF_ARRAY_ELEMS(controls),
+        .controls = controls,
+    };
+
+    if (sar.num <= 0 || sar.den <= 0)
+        return 0;
+    if (ioctl(s->fd, VIDIOC_QUERYCTRL, &query) < 0) {
+        if (errno == EINVAL)
+            return 0;
+        return AVERROR(errno);
+    }
+    av_reduce(&sar.num, &sar.den, sar.num, sar.den, UINT16_MAX);
+    controls[0].value = sar.num;
+    controls[1].value = sar.den;
+    if (ioctl(s->fd, VIDIOC_S_EXT_CTRLS, &ctrls) < 0)
+        return AVERROR(errno);
+    return 0;
+}
+
+#if HAVE_LINUX_HISTB_VENC_H
+static int v4l2_parse_roi(const char *p, struct histb_venc_roi_region *regions)
+{
+    for (int i = 0; *p; i++) {
+        long value[HISTB_VENC_ROI_WORDS];
+
+        if (i == HISTB_VENC_ROI_COUNT)
+            return AVERROR(EINVAL);
+        for (int field = 0; field < HISTB_VENC_ROI_WORDS; field++) {
+            char *end;
+
+            errno = 0;
+            value[field] = strtol(p, &end, 10);
+            if (end == p || errno ||
+                (field < 4 && (value[field] < 0 || value[field] > INT_MAX)) ||
+                (field == 4 && (!value[field] || value[field] < -30 || value[field] > 30)))
+                return AVERROR(EINVAL);
+            p = end;
+            if (field < 4 && *p++ != ':')
+                return AVERROR(EINVAL);
+        }
+        regions[i] = (struct histb_venc_roi_region) {
+            .x = value[0], .y = value[1], .width = value[2],
+            .height = value[3], .qp_delta = value[4],
+        };
+        if (*p && (*p++ != ';' || !*p))
+            return AVERROR(EINVAL);
+    }
+    return 0;
+}
+
+static int v4l2_configure_hivxe_roi(V4L2m2mContext *s)
+{
+    AVCodecContext *avctx = s->avctx;
+    V4L2m2mPriv *priv = s->priv;
+    struct histb_venc_roi_region regions[HISTB_VENC_ROI_COUNT] = { 0 };
+    struct v4l2_capability cap = { 0 };
+    struct v4l2_ext_control control = {
+        .id = V4L2_CID_HISTB_VENC_ROI_REGIONS,
+        .size = sizeof(regions),
+        .ptr = regions,
+    };
+    struct v4l2_ext_controls controls = {
+        .which = V4L2_CTRL_WHICH_CUR_VAL,
+        .controls = &control,
+        .count = 1,
+    };
+
+    if (!priv->roi && !priv->roi_regions)
+        return 0;
+    if ((priv->roi && priv->roi_regions) ||
+        (priv->roi_regions && (!*priv->roi_regions || v4l2_parse_roi(priv->roi_regions, regions) < 0))) {
+        av_log(avctx, AV_LOG_ERROR, "Use either roi or roi_regions=x:y:w:h:delta[;...]\n");
+        return AVERROR(EINVAL);
+    }
+    if (avctx->codec_id != AV_CODEC_ID_H264 ||
+        ioctl(s->fd, VIDIOC_QUERYCAP, &cap) < 0 ||
+        strcmp((const char *)cap.driver, "histb-venc")) {
+        av_log(avctx, AV_LOG_ERROR, "HiVXE ROI requires the HiSTB H.264 encoder\n");
+        return AVERROR(ENOSYS);
+    }
+    if (priv->roi) {
+        int width = (avctx->width + 15) / 16;
+        int height = (avctx->height + 15) / 16;
+
+        regions[0] = (struct histb_venc_roi_region) {
+            .x = width / 4, .y = height / 4,
+            .width = FFMAX(width / 2, 1), .height = FFMAX(height / 2, 1),
+            .qp_delta = priv->roi,
+        };
+    }
+    if (ioctl(s->fd, VIDIOC_S_EXT_CTRLS, &controls) < 0) {
+        int ret = AVERROR(errno);
+
+        av_log(avctx, AV_LOG_ERROR, "Could not set HiVXE ROI regions: %s\n", av_err2str(ret));
+        return ret;
+    }
+    return 0;
+}
+#endif
+
 static int v4l2_prepare_encoder(V4L2m2mContext *s)
 {
     AVCodecContext *avctx = s->avctx;
+    V4L2m2mPriv *priv = s->priv;
     int qmin_cid, qmax_cid, qmin, qmax;
     int ret, val;
 
@@ -186,16 +449,52 @@ static int v4l2_prepare_encoder(V4L2m2mContext *s)
     if (ret)
         return ret;
 
+#if HAVE_LINUX_HISTB_VENC_H
+    ret = v4l2_configure_hivxe_roi(s);
+    if (ret < 0)
+        return ret;
+#endif
+
     /**
      * settings
      */
-    if (avctx->framerate.num || avctx->framerate.den)
-        v4l2_set_timeperframe(s, avctx->framerate.den, avctx->framerate.num);
+    if (avctx->framerate.num || avctx->framerate.den) {
+        ret = v4l2_set_timeperframe(s, avctx->framerate.den,
+                                    avctx->framerate.num);
+        if (ret < 0)
+            return ret;
+    }
+    if (avctx->codec_id == AV_CODEC_ID_H264) {
+        ret = v4l2_set_sar(s);
+        if (ret < 0)
+            return ret;
+    }
 
     /* set ext ctrls */
     v4l2_set_ext_ctrl(s, MPEG_CID(HEADER_MODE), MPEG_VIDEO(HEADER_MODE_SEPARATE), "header mode", 0);
     v4l2_set_ext_ctrl(s, MPEG_CID(BITRATE) , avctx->bit_rate, "bit rate", 1);
-    v4l2_set_ext_ctrl(s, MPEG_CID(FRAME_RC_ENABLE), 1, "frame level rate control", 0);
+    if (avctx->flags & AV_CODEC_FLAG_QSCALE) {
+        int qp = avctx->global_quality / FF_QP2LAMBDA;
+        if (qp <= 0)
+            qp = 26;
+        v4l2_set_ext_ctrl(s, MPEG_CID(FRAME_RC_ENABLE), 0, "frame level rate control", 0);
+        if (avctx->codec_id == AV_CODEC_ID_HEVC) {
+#ifdef V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP
+            v4l2_set_ext_ctrl(s, MPEG_CID(HEVC_I_FRAME_QP), qp, "hevc i frame qp", 0);
+            v4l2_set_ext_ctrl(s, MPEG_CID(HEVC_P_FRAME_QP), qp, "hevc p frame qp", 0);
+#endif
+        } else {
+            v4l2_set_ext_ctrl(s, MPEG_CID(H264_I_FRAME_QP), qp, "i frame qp", 0);
+            v4l2_set_ext_ctrl(s, MPEG_CID(H264_P_FRAME_QP), qp, "p frame qp", 0);
+        }
+    } else {
+        int bmode = (avctx->rc_max_rate > 0 && avctx->rc_max_rate != avctx->bit_rate) ?
+            V4L2_MPEG_VIDEO_BITRATE_MODE_VBR : V4L2_MPEG_VIDEO_BITRATE_MODE_CBR;
+        v4l2_set_ext_ctrl(s, MPEG_CID(FRAME_RC_ENABLE), 1, "frame level rate control", 0);
+        v4l2_set_ext_ctrl(s, MPEG_CID(BITRATE_MODE), bmode, "bitrate mode", 0);
+        if (bmode == V4L2_MPEG_VIDEO_BITRATE_MODE_VBR && avctx->rc_max_rate > 0)
+            v4l2_set_ext_ctrl(s, MPEG_CID(BITRATE_PEAK), avctx->rc_max_rate, "peak bit rate", 0);
+    }
     v4l2_set_ext_ctrl(s, MPEG_CID(GOP_SIZE), avctx->gop_size,"gop size", 1);
 
     av_log(avctx, AV_LOG_DEBUG,
@@ -206,17 +505,39 @@ static int v4l2_prepare_encoder(V4L2m2mContext *s)
 
     switch (avctx->codec_id) {
     case AV_CODEC_ID_H264:
-        if (avctx->profile != AV_PROFILE_UNKNOWN) {
-            val = v4l2_h264_profile_from_ff(avctx->profile);
-            if (val < 0)
-                av_log(avctx, AV_LOG_WARNING, "h264 profile not found\n");
-            else
-                v4l2_set_ext_ctrl(s, MPEG_CID(H264_PROFILE), val, "h264 profile", 1);
+        ret = v4l2_set_h264_codec_controls(s);
+        if (ret < 0)
+            return ret;
+        if (avctx->slices > 1) {
+            int mb_h = (avctx->height + 15) / 16;
+            int max_mb = (mb_h + avctx->slices - 1) / avctx->slices;
+            if (max_mb < 1)
+                max_mb = 1;
+            v4l2_set_ext_ctrl(s, MPEG_CID(MULTI_SLICE_MODE),
+                              V4L2_MPEG_VIDEO_MULTI_SLICE_MODE_MAX_MB, "slice mode", 1);
+            v4l2_set_ext_ctrl(s, MPEG_CID(MULTI_SLICE_MAX_MB), max_mb, "slice max mb", 1);
+        }
+        if (priv->intra_refresh > 0) {
+            v4l2_set_ext_ctrl(s, MPEG_CID(INTRA_REFRESH_PERIOD), priv->intra_refresh, "intra refresh period", 0);
+            v4l2_set_ext_ctrl(s, MPEG_CID(INTRA_REFRESH_PERIOD_TYPE), 1, "intra refresh type", 0);
         }
         qmin_cid = MPEG_CID(H264_MIN_QP);
         qmax_cid = MPEG_CID(H264_MAX_QP);
         qmin = 0;
         qmax = 51;
+        break;
+    case AV_CODEC_ID_HEVC:
+        ret = v4l2_set_hevc_codec_controls(s);
+        if (ret < 0)
+            return ret;
+#ifdef V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP
+        qmin_cid = MPEG_CID(HEVC_MIN_QP);
+        qmax_cid = MPEG_CID(HEVC_MAX_QP);
+        qmin = 0;
+        qmax = 51;
+#else
+        return 0;
+#endif
         break;
     case AV_CODEC_ID_MPEG4:
         if (avctx->profile != AV_PROFILE_UNKNOWN) {
@@ -275,6 +596,20 @@ static int v4l2_send_frame(AVCodecContext *avctx, const AVFrame *frame)
 {
     V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
     V4L2Context *const output = &s->output;
+
+    if (frame && (avctx->codec_id == AV_CODEC_ID_H264 || avctx->codec_id == AV_CODEC_ID_HEVC) &&
+        ((frame->color_range != AVCOL_RANGE_UNSPECIFIED &&
+          (frame->color_range == AVCOL_RANGE_JPEG) != (avctx->color_range == AVCOL_RANGE_JPEG)) ||
+         (frame->color_primaries != AVCOL_PRI_UNSPECIFIED &&
+          avctx->color_primaries != AVCOL_PRI_UNSPECIFIED &&
+          frame->color_primaries != avctx->color_primaries) ||
+         (frame->color_trc != AVCOL_TRC_UNSPECIFIED &&
+          avctx->color_trc != AVCOL_TRC_UNSPECIFIED && frame->color_trc != avctx->color_trc) ||
+         (frame->colorspace != AVCOL_SPC_UNSPECIFIED &&
+          avctx->colorspace != AVCOL_SPC_UNSPECIFIED && frame->colorspace != avctx->colorspace))) {
+        av_log(avctx, AV_LOG_ERROR, "V4L2 encoder input colorimetry changed after negotiation\n");
+        return AVERROR(EINVAL);
+    }
 
 #ifdef V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME
     if (frame && frame->pict_type == AV_PICTURE_TYPE_I)
@@ -353,7 +688,24 @@ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
 
     /* output context */
     output->av_codec_id = AV_CODEC_ID_RAWVIDEO;
-    output->av_pix_fmt = avctx->pix_fmt;
+    if (avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME) {
+        AVHWFramesContext *frames;
+
+        if (!avctx->hw_frames_ctx)
+            return AVERROR(EINVAL);
+        frames = (AVHWFramesContext *)avctx->hw_frames_ctx->data;
+        if (frames->sw_format != AV_PIX_FMT_NV12 && frames->sw_format != AV_PIX_FMT_NV21)
+            return AVERROR(EINVAL);
+        output->av_pix_fmt = frames->sw_format;
+        output->memory = V4L2_MEMORY_DMABUF;
+        if (frames->device_ctx->type == AV_HWDEVICE_TYPE_V4L2REQUEST) {
+            const AVV4L2RequestFramesContext *request = frames->hwctx;
+
+            output->bytesperline = request->bytesperline;
+        }
+    } else {
+        output->av_pix_fmt = avctx->pix_fmt;
+    }
 
     /* capture context */
     capture->av_codec_id = avctx->codec_id;
@@ -372,7 +724,7 @@ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
         v4l2_fmt_output = output->format.fmt.pix.pixelformat;
 
     pix_fmt_output = ff_v4l2_format_v4l2_to_avfmt(v4l2_fmt_output, AV_CODEC_ID_RAWVIDEO);
-    if (pix_fmt_output != avctx->pix_fmt) {
+    if (pix_fmt_output != output->av_pix_fmt) {
         const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(pix_fmt_output);
         av_log(avctx, AV_LOG_ERROR, "Encoder requires %s pixel format.\n", desc->name);
         return AVERROR(EINVAL);
@@ -389,14 +741,55 @@ static av_cold int v4l2_encode_close(AVCodecContext *avctx)
 #define OFFSET(x) offsetof(V4L2m2mPriv, x)
 #define FLAGS AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_ENCODING_PARAM
 
+#if HAVE_LINUX_HISTB_VENC_H
+#define V4L_M2M_HIVXE_ROI_OPTS \
+    { "roi", "HiVXE center region delta QP", \
+        OFFSET(roi), AV_OPT_TYPE_INT, { .i64 = 0 }, -30, 30, FLAGS }, \
+    { "roi_regions", "HiVXE non-overlapping x:y:w:h:delta rectangles in macroblocks, separated by ;", \
+        OFFSET(roi_regions), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, FLAGS },
+#else
+#define V4L_M2M_HIVXE_ROI_OPTS
+#endif
+
 #define V4L_M2M_CAPTURE_OPTS \
     V4L_M2M_DEFAULT_OPTS,\
     { "num_capture_buffers", "Number of buffers in the capture context", \
-        OFFSET(num_capture_buffers), AV_OPT_TYPE_INT, {.i64 = 4 }, 4, INT_MAX, FLAGS }
+        OFFSET(num_capture_buffers), AV_OPT_TYPE_INT, {.i64 = 4 }, 4, INT_MAX, FLAGS }, \
+    V4L_M2M_HIVXE_ROI_OPTS \
+    { "intra_refresh", "HiVXE periodic IDR interval in frames (0=disabled)", \
+        OFFSET(intra_refresh), AV_OPT_TYPE_INT, {.i64 = 0 }, 0, 1000, FLAGS }
 
 static const AVOption mpeg4_options[] = {
     V4L_M2M_CAPTURE_OPTS,
     FF_MPEG4_PROFILE_OPTS
+    { NULL },
+};
+
+static const AVOption h264_options[] = {
+    V4L_M2M_CAPTURE_OPTS,
+    FF_AVCTX_PROFILE_OPTION("baseline",             NULL, VIDEO, AV_PROFILE_H264_BASELINE)
+    FF_AVCTX_PROFILE_OPTION("constrained_baseline", NULL, VIDEO, AV_PROFILE_H264_CONSTRAINED_BASELINE)
+    FF_AVCTX_PROFILE_OPTION("main",                 NULL, VIDEO, AV_PROFILE_H264_MAIN)
+    FF_AVCTX_PROFILE_OPTION("extended",             NULL, VIDEO, AV_PROFILE_H264_EXTENDED)
+    FF_AVCTX_PROFILE_OPTION("high",                 NULL, VIDEO, AV_PROFILE_H264_HIGH)
+    FF_AVCTX_PROFILE_OPTION("high10",               NULL, VIDEO, AV_PROFILE_H264_HIGH_10)
+    FF_AVCTX_PROFILE_OPTION("high422",              NULL, VIDEO, AV_PROFILE_H264_HIGH_422)
+    FF_AVCTX_PROFILE_OPTION("high444p",             NULL, VIDEO, AV_PROFILE_H264_HIGH_444_PREDICTIVE)
+    { "coder", "Entropy coder type", OFFSET(coder), AV_OPT_TYPE_INT, { .i64 = -1 },
+      -1, MPEG_VIDEO(H264_ENTROPY_MODE_CABAC), FLAGS, .unit = "coder" },
+    { "default", NULL, 0, AV_OPT_TYPE_CONST, { .i64 = -1 }, 0, 0, FLAGS, .unit = "coder" },
+    { "cavlc", NULL, 0, AV_OPT_TYPE_CONST, { .i64 = MPEG_VIDEO(H264_ENTROPY_MODE_CAVLC) },
+      0, 0, FLAGS, .unit = "coder" },
+    { "cabac", NULL, 0, AV_OPT_TYPE_CONST, { .i64 = MPEG_VIDEO(H264_ENTROPY_MODE_CABAC) },
+      0, 0, FLAGS, .unit = "coder" },
+    { NULL },
+};
+
+static const AVOption hevc_options[] = {
+    V4L_M2M_CAPTURE_OPTS,
+    FF_AVCTX_PROFILE_OPTION("main",           NULL, VIDEO, AV_PROFILE_HEVC_MAIN)
+    FF_AVCTX_PROFILE_OPTION("main10",         NULL, VIDEO, AV_PROFILE_HEVC_MAIN_10)
+    FF_AVCTX_PROFILE_OPTION("main_still_picture", NULL, VIDEO, AV_PROFILE_HEVC_MAIN_STILL_PICTURE)
     { NULL },
 };
 
@@ -409,6 +802,13 @@ static const FFCodecDefault v4l2_m2m_defaults[] = {
     { "qmin", "-1" },
     { "qmax", "-1" },
     { NULL },
+};
+
+
+static const AVCodecHWConfigInternal *const v4l2_m2m_hw_configs[] = {
+    HW_CONFIG_ENCODER_FRAMES(DRM_PRIME, V4L2REQUEST),
+    HW_CONFIG_ENCODER_FRAMES(DRM_PRIME, DRM),
+    NULL,
 };
 
 #define M2MENC_CLASS(NAME, OPTIONS_NAME) \
@@ -433,14 +833,16 @@ static const FFCodecDefault v4l2_m2m_defaults[] = {
         .close          = v4l2_encode_close, \
         .defaults       = v4l2_m2m_defaults, \
         .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY, \
-        .color_ranges   = AVCOL_RANGE_MPEG, \
+        .color_ranges   = AVCOL_RANGE_MPEG | \
+                          (((CODEC) == AV_CODEC_ID_H264 || (CODEC) == AV_CODEC_ID_HEVC) ? AVCOL_RANGE_JPEG : 0), \
         .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | \
                           FF_CODEC_CAP_INIT_CLEANUP, \
         .p.wrapper_name = "v4l2m2m", \
+        .hw_configs     = v4l2_m2m_hw_configs, \
     }
 
 M2MENC(mpeg4,"MPEG4", mpeg4_options, AV_CODEC_ID_MPEG4);
 M2MENC(h263, "H.263", options,       AV_CODEC_ID_H263);
-M2MENC(h264, "H.264", options,       AV_CODEC_ID_H264);
-M2MENC(hevc, "HEVC",  options,       AV_CODEC_ID_HEVC);
+M2MENC(h264, "H.264", h264_options,  AV_CODEC_ID_H264);
+M2MENC(hevc, "HEVC",  hevc_options,  AV_CODEC_ID_HEVC);
 M2MENC(vp8,  "VP8",   options,       AV_CODEC_ID_VP8);

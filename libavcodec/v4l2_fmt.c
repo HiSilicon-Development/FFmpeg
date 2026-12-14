@@ -42,17 +42,29 @@ static const struct fmt_conversion {
     { AV_FMT(RGB24),       AV_CODEC(RAWVIDEO),    V4L2_FMT(RGB24) },
     { AV_FMT(BGR0),        AV_CODEC(RAWVIDEO),    V4L2_FMT(BGR32) },
     { AV_FMT(0RGB),        AV_CODEC(RAWVIDEO),    V4L2_FMT(RGB32) },
+#ifdef V4L2_PIX_FMT_RGBA32
+    { AV_FMT(RGBA),        AV_CODEC(RAWVIDEO),    V4L2_FMT(RGBA32) },
+#endif
+#ifdef V4L2_PIX_FMT_ABGR32
+    { AV_FMT(BGRA),        AV_CODEC(RAWVIDEO),    V4L2_FMT(ABGR32) },
+#endif
     { AV_FMT(GRAY8),       AV_CODEC(RAWVIDEO),    V4L2_FMT(GREY) },
     { AV_FMT(YUV420P),     AV_CODEC(RAWVIDEO),    V4L2_FMT(YUV420) },
     { AV_FMT(YUYV422),     AV_CODEC(RAWVIDEO),    V4L2_FMT(YUYV) },
+    { AV_FMT(YVYU422),     AV_CODEC(RAWVIDEO),    V4L2_FMT(YVYU) },
     { AV_FMT(UYVY422),     AV_CODEC(RAWVIDEO),    V4L2_FMT(UYVY) },
     { AV_FMT(YUV422P),     AV_CODEC(RAWVIDEO),    V4L2_FMT(YUV422P) },
     { AV_FMT(YUV411P),     AV_CODEC(RAWVIDEO),    V4L2_FMT(YUV411P) },
     { AV_FMT(YUV410P),     AV_CODEC(RAWVIDEO),    V4L2_FMT(YUV410) },
     { AV_FMT(YUV410P),     AV_CODEC(RAWVIDEO),    V4L2_FMT(YVU410) },
     { AV_FMT(NV12),        AV_CODEC(RAWVIDEO),    V4L2_FMT(NV12) },
+    { AV_FMT(NV21),        AV_CODEC(RAWVIDEO),    V4L2_FMT(NV21) },
+    { AV_FMT(P010LE),      AV_CODEC(RAWVIDEO),    v4l2_fourcc('P', '0', '1', '0') },
+    { AV_FMT(NV16),        AV_CODEC(RAWVIDEO),    V4L2_FMT(NV16) },
+    { AV_FMT(NV24),        AV_CODEC(RAWVIDEO),    V4L2_FMT(NV24) },
     { AV_FMT(NONE),        AV_CODEC(MJPEG),       V4L2_FMT(MJPEG) },
     { AV_FMT(NONE),        AV_CODEC(MJPEG),       V4L2_FMT(JPEG) },
+    { AV_FMT(NONE),        AV_CODEC(PNG),         v4l2_fourcc('P', 'N', 'G', ' ') },
 #ifdef V4L2_PIX_FMT_SRGGB8
     { AV_FMT(BAYER_BGGR8), AV_CODEC(RAWVIDEO),    V4L2_FMT(SBGGR8) },
     { AV_FMT(BAYER_GBRG8), AV_CODEC(RAWVIDEO),    V4L2_FMT(SGBRG8) },
@@ -95,6 +107,12 @@ static const struct fmt_conversion {
 #ifdef V4L2_PIX_FMT_MPEG2
     { AV_FMT(NONE),        AV_CODEC(MPEG2VIDEO),  V4L2_FMT(MPEG2) },
 #endif
+#ifdef V4L2_PIX_FMT_VP6
+    { AV_FMT(NONE),        AV_CODEC(VP6),         V4L2_FMT(VP6) },
+#endif
+#ifdef V4L2_PIX_FMT_VP6F
+    { AV_FMT(NONE),        AV_CODEC(VP6F),        V4L2_FMT(VP6F) },
+#endif
 #ifdef V4L2_PIX_FMT_VP8
     { AV_FMT(NONE),        AV_CODEC(VP8),         V4L2_FMT(VP8) },
 #endif
@@ -107,16 +125,28 @@ static const struct fmt_conversion {
 #ifdef V4L2_PIX_FMT_VC1_ANNEX_G
     { AV_FMT(NONE),        AV_CODEC(VC1),         V4L2_FMT(VC1_ANNEX_G) },
 #endif
+#ifdef V4L2_PIX_FMT_VC1_ANNEX_L
+    { AV_FMT(NONE),        AV_CODEC(WMV3),        V4L2_FMT(VC1_ANNEX_L) },
+#endif
+#ifdef V4L2_PIX_FMT_RV30
+    { AV_FMT(NONE),        AV_CODEC(RV30),        V4L2_FMT(RV30) },
+#endif
+#ifdef V4L2_PIX_FMT_RV40
+    { AV_FMT(NONE),        AV_CODEC(RV40),        V4L2_FMT(RV40) },
+#endif
+    { AV_FMT(NONE),        AV_CODEC(RV30),        V4L2_FMT(HISTB_RV30) },
+    { AV_FMT(NONE),        AV_CODEC(CAVS),        v4l2_fourcc('A', 'V', 'S', '1') },
+    { AV_FMT(NONE),        AV_CODEC(AVS2),        v4l2_fourcc('A', 'V', 'S', '2') },
 };
 
-uint32_t ff_v4l2_format_avcodec_to_v4l2(enum AVCodecID avcodec)
+enum AVCodecID ff_v4l2_format_v4l2_to_avcodec(uint32_t v4l2_fmt)
 {
     int i;
     for (i = 0; i < FF_ARRAY_ELEMS(fmt_map); i++) {
-        if (fmt_map[i].avcodec == avcodec)
-            return fmt_map[i].v4l2_fmt;
+        if (fmt_map[i].v4l2_fmt == v4l2_fmt)
+            return fmt_map[i].avcodec;
     }
-    return 0;
+    return AV_CODEC_ID_NONE;
 }
 
 uint32_t ff_v4l2_format_avfmt_to_v4l2(enum AVPixelFormat avfmt)

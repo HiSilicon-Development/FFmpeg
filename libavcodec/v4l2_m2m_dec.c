@@ -22,7 +22,10 @@
  */
 
 #include <linux/videodev2.h>
+#include <poll.h>
 #include <sys/ioctl.h>
+#include "config_components.h"
+#include "libavutil/intreadwrite.h"
 #include "libavutil/pixfmt.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/opt.h"
@@ -33,6 +36,9 @@
 #include "v4l2_context.h"
 #include "v4l2_m2m.h"
 #include "v4l2_fmt.h"
+#if CONFIG_MPEG1_V4L2M2M_DECODER
+#include "mpeg1_cv200.h"
+#endif
 
 static int v4l2_try_start(AVCodecContext *avctx)
 {
@@ -54,6 +60,35 @@ static int v4l2_try_start(AVCodecContext *avctx)
     if (capture->streamon)
         return 0;
 
+#if CONFIG_VP6_V4L2M2M_DECODER || CONFIG_VP6F_V4L2M2M_DECODER || \
+    CONFIG_AVS2_V4L2M2M_DECODER || CONFIG_CAVS_V4L2M2M_DECODER || \
+    CONFIG_MPEG4_V4L2M2M_DECODER
+    if (avctx->codec_id == AV_CODEC_ID_VP6 || avctx->codec_id == AV_CODEC_ID_VP6F ||
+        avctx->codec_id == AV_CODEC_ID_AVS2 || avctx->codec_id == AV_CODEC_ID_CAVS ||
+        avctx->codec_id == AV_CODEC_ID_MPEG4) {
+        struct pollfd pfd = { .fd = s->fd, .events = POLLPRI };
+        struct v4l2_event event = { 0 };
+
+        /* CAPTURE geometry/bit-depth comes from the first OUTPUT sequence/keyframe.
+         * Multi-packet / reordering decoders may need several packets before emitting
+         * SOURCE_CHANGE, so return EAGAIN while feeding and only wait longer on drain. */
+        ret = poll(&pfd, 1, s->draining ? 1000 : 50);
+        if (ret < 0)
+            return AVERROR(errno);
+        if (!ret)
+            return s->draining ? AVERROR_EOF : AVERROR(EAGAIN);
+        if (!(pfd.revents & POLLPRI))
+            return AVERROR(EIO);
+        if (ioctl(s->fd, VIDIOC_DQEVENT, &event) < 0)
+            return AVERROR(errno);
+        if (event.type == V4L2_EVENT_EOS)
+            return AVERROR_EOF;
+        if (event.type != V4L2_EVENT_SOURCE_CHANGE ||
+            !(event.u.src_change.changes & V4L2_EVENT_SRC_CH_RESOLUTION))
+            return AVERROR_INVALIDDATA;
+    }
+#endif
+
     /* 2. get the capture format */
     capture->format.type = capture->type;
     ret = ioctl(s->fd, VIDIOC_G_FMT, &capture->format);
@@ -65,7 +100,40 @@ static int v4l2_try_start(AVCodecContext *avctx)
     /* 2.1 update the AVCodecContext */
     avctx->pix_fmt = ff_v4l2_format_v4l2_to_avfmt(capture->format.fmt.pix_mp.pixelformat, AV_CODEC_ID_RAWVIDEO);
     capture->av_pix_fmt = avctx->pix_fmt;
+#if CONFIG_AVS2_V4L2M2M_DECODER || CONFIG_CAVS_V4L2M2M_DECODER
+    if (avctx->codec_id == AV_CODEC_ID_AVS2 || avctx->codec_id == AV_CODEC_ID_CAVS) {
+        capture->width  = V4L2_TYPE_IS_MULTIPLANAR(capture->type) ?
+                          capture->format.fmt.pix_mp.width :
+                          capture->format.fmt.pix.width;
+        capture->height = V4L2_TYPE_IS_MULTIPLANAR(capture->type) ?
+                          capture->format.fmt.pix_mp.height :
+                          capture->format.fmt.pix.height;
+        selection.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        selection.target = V4L2_SEL_TGT_COMPOSE;
+        if (!ioctl(s->fd, VIDIOC_G_SELECTION, &selection) &&
+            selection.r.width > 0 && selection.r.height > 0 &&
+            selection.r.width <= capture->width &&
+            selection.r.height <= capture->height) {
+            capture->width  = selection.r.width;
+            capture->height = selection.r.height;
+        }
+        ret = ff_set_dimensions(avctx, capture->width, capture->height);
+        if (ret < 0)
+            return ret;
+    }
+#endif
 
+#if CONFIG_VP6_V4L2M2M_DECODER || CONFIG_VP6F_V4L2M2M_DECODER
+    if (avctx->codec_id == AV_CODEC_ID_VP6 || avctx->codec_id == AV_CODEC_ID_VP6F) {
+        /* Keep the coded row range until the VP6 presentation step. */
+        capture->width  = capture->format.fmt.pix.width;
+        capture->height = capture->format.fmt.pix.height;
+        ret = ff_set_dimensions(avctx, capture->width, capture->height);
+        if (ret < 0)
+            return ret;
+        goto alloc_capture;
+    }
+#endif
     /* 3. set the crop parameters */
     selection.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     selection.r.height = avctx->coded_height;
@@ -83,6 +151,9 @@ static int v4l2_try_start(AVCodecContext *avctx)
         }
     }
 
+#if CONFIG_VP6_V4L2M2M_DECODER || CONFIG_VP6F_V4L2M2M_DECODER
+alloc_capture:
+#endif
     /* 4. init the capture context now that we have the capture format */
     if (!capture->buffers) {
         ret = ff_v4l2_context_init(capture);
@@ -133,47 +204,265 @@ static int v4l2_prepare_decoder(V4L2m2mContext *s)
     return 0;
 }
 
+static int v4l2_mpeg4_set_packet_pts(AVCodecContext *avctx,
+                                     V4L2m2mPriv *priv, AVPacket *pkt)
+{
+    static const AVRational parser_timebase = { 1, 1200000 };
+    AVRational packet_timebase = avctx->pkt_timebase.num ?
+                                 avctx->pkt_timebase : avctx->time_base;
+    uint8_t *parsed_data;
+    int parsed_size;
+    int ret;
+
+    if (avctx->codec_id != AV_CODEC_ID_MPEG4 || !pkt->size)
+        return 0;
+    if (!priv->mpeg4_parser || !avctx->framerate.num ||
+        !packet_timebase.num || !packet_timebase.den)
+        return AVERROR_INVALIDDATA;
+
+    ret = av_parser_parse2(priv->mpeg4_parser, avctx,
+                           &parsed_data, &parsed_size,
+                           pkt->data, pkt->size,
+                           AV_NOPTS_VALUE, AV_NOPTS_VALUE, pkt->pos);
+    if (ret < 0)
+        return ret;
+    if (!parsed_size || priv->mpeg4_parser->pts == AV_NOPTS_VALUE)
+        return AVERROR_INVALIDDATA;
+
+    /* Stateful V4L2 copies this timestamp to the reordered CAPTURE frame. */
+    pkt->pts = av_rescale_q(priv->mpeg4_parser->pts,
+                            parser_timebase, packet_timebase);
+    return 0;
+}
+
+static int v4l2_wmv3_queue_sequence(AVCodecContext *avctx,
+                                    V4L2m2mPriv *priv,
+                                    V4L2Context *output)
+{
+    AVPacket sequence = { 0 };
+    int ret;
+
+    if (avctx->codec_id != AV_CODEC_ID_WMV3 || priv->wmv3_sequence_queued)
+        return 0;
+    if (!avctx->extradata || avctx->extradata_size != 4) {
+        av_log(avctx, AV_LOG_ERROR,
+               "WMV3 V4L2 requires a 4-byte Annex L sequence header\n");
+        return AVERROR_INVALIDDATA;
+    }
+
+    sequence.data = avctx->extradata;
+    sequence.size = avctx->extradata_size;
+    sequence.pts = AV_NOPTS_VALUE;
+    sequence.dts = AV_NOPTS_VALUE;
+    ret = ff_v4l2_context_enqueue_packet(output, &sequence);
+    if (ret < 0)
+        return ret;
+
+    priv->wmv3_sequence_queued = 1;
+    return 0;
+}
+
+/*
+ * The driver parses MPEG-4 itself and needs a visual object sequence and VOL
+ * before a VOP.  Container demuxers provide those headers in avctx->extradata,
+ * so queue them ahead of packets that start at the VOP.  Raw m4v input has no
+ * codec extradata; its first packet carries the headers and is passed through
+ * unchanged for the driver's parser to consume.
+ */
+static int v4l2_mpeg4_queue_headers(AVCodecContext *avctx,
+                                    V4L2m2mPriv *priv,
+                                    V4L2Context *output)
+{
+    AVPacket headers = { 0 };
+    int ret;
+
+    if (avctx->codec_id != AV_CODEC_ID_MPEG4 || priv->mpeg4_headers_queued)
+        return 0;
+    if (!avctx->extradata || !avctx->extradata_size)
+        return 0;
+
+    headers.data = avctx->extradata;
+    headers.size = avctx->extradata_size;
+    headers.pts = AV_NOPTS_VALUE;
+    headers.dts = AV_NOPTS_VALUE;
+    ret = ff_v4l2_context_enqueue_packet(output, &headers);
+    if (ret < 0)
+        return ret;
+
+    priv->mpeg4_headers_queued = 1;
+    return 0;
+}
+
+#if CONFIG_MPEG1_V4L2M2M_DECODER
+static int v4l2_mpeg1_starts_sequence(const AVPacket *pkt)
+{
+    int pos = 0;
+
+    while (pos <= pkt->size - 4 && !(pkt->data[pos] | pkt->data[pos + 1] |
+                                     pkt->data[pos + 2]))
+        pos++;
+    return pos <= pkt->size - 4 && AV_RB32(pkt->data + pos) == 0x000001b3;
+}
+
+static int v4l2_mpeg1_prepare_packet(V4L2m2mContext *s)
+{
+    AVCodecContext *avctx = s->avctx;
+    AVPacket normalized = { 0 };
+    int width = s->mpeg1.width, height = s->mpeg1.height;
+    int ret;
+
+    if (!s->mpeg1.started && avctx->extradata_size &&
+        !v4l2_mpeg1_starts_sequence(&s->buf_pkt)) {
+        AVPacket sequence = {
+            .data = avctx->extradata,
+            .size = avctx->extradata_size,
+            .pts  = AV_NOPTS_VALUE,
+            .dts  = AV_NOPTS_VALUE,
+        };
+
+        ret = ff_mpeg1_cv200_normalize(&sequence, &normalized, &width, &height);
+        if (ret < 0)
+            return ret;
+        if (ret || !width || !height) {
+            av_packet_unref(&normalized);
+            return AVERROR_INVALIDDATA;
+        }
+        ret = ff_v4l2_context_enqueue_packet(&s->output, &sequence);
+        if (ret < 0)
+            return ret;
+        s->mpeg1.started = 1;
+        s->mpeg1.width = width;
+        s->mpeg1.height = height;
+    }
+
+    ret = ff_mpeg1_cv200_normalize(&s->buf_pkt, &normalized, &width, &height);
+    if (ret < 0)
+        return ret;
+    if (ret) {
+        av_packet_unref(&s->buf_pkt);
+        av_packet_move_ref(&s->buf_pkt, &normalized);
+    }
+    s->mpeg1.next_width = width;
+    s->mpeg1.next_height = height;
+    s->mpeg1.prepared = 1;
+    return 0;
+}
+#endif
+
+static inline int v4l2_dequeue_frame(V4L2m2mContext *s, AVFrame *frame, int timeout)
+{
+    int ret = ff_v4l2_context_dequeue_frame(&s->capture, frame, timeout);
+
+#if CONFIG_VP6_V4L2M2M_DECODER || CONFIG_VP6F_V4L2M2M_DECODER
+    AVCodecContext *avctx = s->avctx;
+    V4L2m2mPriv *priv = s->priv;
+    int crop_x = 0, crop_y = 0;
+
+    if (ret < 0 || (avctx->codec_id != AV_CODEC_ID_VP6 &&
+                    avctx->codec_id != AV_CODEC_ID_VP6F))
+        return ret;
+
+    if (avctx->extradata_size == 1) {
+        crop_x = avctx->extradata[0] >> 4;
+        crop_y = avctx->extradata[0] & 0xf;
+    } else if (!avctx->extradata_size && priv->vp6_visible_width > 0 &&
+               priv->vp6_visible_height > 0 &&
+               FFALIGN(priv->vp6_visible_width, 16) == frame->width &&
+               FFALIGN(priv->vp6_visible_height, 16) == frame->height) {
+        crop_x = frame->width - priv->vp6_visible_width;
+        crop_y = frame->height - priv->vp6_visible_height;
+    }
+    if ((frame->format != AV_PIX_FMT_NV21 && frame->format != AV_PIX_FMT_NV12) ||
+        !frame->data[0] || !frame->data[1] || frame->linesize[0] < frame->width ||
+        frame->linesize[1] < frame->width || frame->width <= crop_x ||
+        frame->height <= crop_y || ((frame->width | frame->height) & 15)) {
+        av_frame_unref(frame);
+        return AVERROR_INVALIDDATA;
+    }
+
+    if (avctx->codec_id == AV_CODEC_ID_VP6) {
+        /* VP60 is bottom-up. Flip the view, not the capture allocation. */
+        frame->data[0] += (ptrdiff_t)(frame->height - 1) * frame->linesize[0];
+        frame->data[1] += (ptrdiff_t)(frame->height / 2 - 1) * frame->linesize[1];
+        frame->linesize[0] = -frame->linesize[0];
+        frame->linesize[1] = -frame->linesize[1];
+    }
+    frame->width -= crop_x;
+    frame->height -= crop_y;
+#endif
+    return ret;
+}
+
 static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
 {
-    V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
-    V4L2Context *const capture = &s->capture;
+    V4L2m2mPriv *priv = avctx->priv_data;
+    V4L2m2mContext *s = priv->context;
     V4L2Context *const output = &s->output;
     int ret;
+
+    ret = v4l2_wmv3_queue_sequence(avctx, priv, output);
+    if (ret < 0)
+        return ret;
+
+    ret = v4l2_mpeg4_queue_headers(avctx, priv, output);
+    if (ret < 0)
+        return ret;
 
     if (!s->buf_pkt.size) {
         ret = ff_decode_get_packet(avctx, &s->buf_pkt);
         if (ret < 0) {
             if (ret == AVERROR(EAGAIN))
-                return ff_v4l2_context_dequeue_frame(capture, frame, 0);
+                return v4l2_dequeue_frame(s, frame, 0);
             else if (ret != AVERROR_EOF)
                 return ret;
         }
+        ret = v4l2_mpeg4_set_packet_pts(avctx, priv, &s->buf_pkt);
+        if (ret < 0)
+            return ret;
     }
 
     if (s->draining)
         goto dequeue;
+
+#if CONFIG_MPEG1_V4L2M2M_DECODER
+    if (s->mpeg1.enabled && s->buf_pkt.size && !s->mpeg1.prepared) {
+        ret = v4l2_mpeg1_prepare_packet(s);
+        if (ret == AVERROR(EAGAIN))
+            return ret;
+        if (ret < 0)
+            goto fail;
+    }
+#endif
 
     ret = ff_v4l2_context_enqueue_packet(output, &s->buf_pkt);
     if (ret < 0 && ret != AVERROR(EAGAIN))
         goto fail;
 
     /* if EAGAIN don't unref packet and try to enqueue in the next iteration */
-    if (ret != AVERROR(EAGAIN))
-        av_packet_unref(&s->buf_pkt);
-
-    if (!s->draining) {
-        ret = v4l2_try_start(avctx);
-        if (ret) {
-            /* can't recover */
-            if (ret != AVERROR(ENOMEM))
-                ret = 0;
-            goto fail;
+    if (ret != AVERROR(EAGAIN)) {
+#if CONFIG_MPEG1_V4L2M2M_DECODER
+        if (s->mpeg1.prepared) {
+            s->mpeg1.started = 1;
+            s->mpeg1.width = s->mpeg1.next_width;
+            s->mpeg1.height = s->mpeg1.next_height;
+            s->mpeg1.prepared = 0;
         }
+#endif
+        av_packet_unref(&s->buf_pkt);
+    }
+
+    if (!s->capture.streamon) {
+        ret = v4l2_try_start(avctx);
+        if (ret)
+            goto fail;
     }
 
 dequeue:
-    return ff_v4l2_context_dequeue_frame(capture, frame, -1);
+    return v4l2_dequeue_frame(s, frame, -1);
 fail:
+#if CONFIG_MPEG1_V4L2M2M_DECODER
+    s->mpeg1.prepared = 0;
+#endif
     av_packet_unref(&s->buf_pkt);
     return ret;
 }
@@ -206,6 +495,21 @@ static av_cold int v4l2_decode_init(AVCodecContext *avctx)
     capture->av_pix_fmt = avctx->pix_fmt;
 
     s->avctx = avctx;
+#if CONFIG_VP6_V4L2M2M_DECODER || CONFIG_VP6F_V4L2M2M_DECODER
+    if (avctx->codec_id == AV_CODEC_ID_VP6 || avctx->codec_id == AV_CODEC_ID_VP6F) {
+        priv->vp6_visible_width = avctx->width;
+        priv->vp6_visible_height = avctx->height;
+    }
+#endif
+    if (avctx->codec_id == AV_CODEC_ID_RV30 || avctx->codec_id == AV_CODEC_ID_RV40)
+        avctx->has_b_frames = 1;
+    if (avctx->codec_id == AV_CODEC_ID_MPEG4) {
+        priv->mpeg4_parser = av_parser_init(AV_CODEC_ID_MPEG4);
+        if (!priv->mpeg4_parser)
+            return AVERROR(ENOMEM);
+        priv->mpeg4_parser->flags |= PARSER_FLAG_COMPLETE_FRAMES |
+                                     PARSER_FLAG_USE_CODEC_TS;
+    }
     ret = ff_v4l2_m2m_codec_init(priv);
     if (ret) {
         av_log(avctx, AV_LOG_ERROR, "can't configure decoder\n");
@@ -217,7 +521,11 @@ static av_cold int v4l2_decode_init(AVCodecContext *avctx)
 
 static av_cold int v4l2_decode_close(AVCodecContext *avctx)
 {
-    return ff_v4l2_m2m_codec_end(avctx->priv_data);
+    V4L2m2mPriv *priv = avctx->priv_data;
+
+    av_parser_close(priv->mpeg4_parser);
+    priv->mpeg4_parser = NULL;
+    return ff_v4l2_m2m_codec_end(priv);
 }
 
 #define OFFSET(x) offsetof(V4L2m2mPriv, x)
@@ -261,8 +569,15 @@ M2MDEC(h264,  "H.264", AV_CODEC_ID_H264,       "h264_mp4toannexb");
 M2MDEC(hevc,  "HEVC",  AV_CODEC_ID_HEVC,       "hevc_mp4toannexb");
 M2MDEC(mpeg1, "MPEG1", AV_CODEC_ID_MPEG1VIDEO, NULL);
 M2MDEC(mpeg2, "MPEG2", AV_CODEC_ID_MPEG2VIDEO, NULL);
-M2MDEC(mpeg4, "MPEG4", AV_CODEC_ID_MPEG4,      NULL);
+M2MDEC(mpeg4, "MPEG4", AV_CODEC_ID_MPEG4,      "mpeg4_unpack_bframes");
 M2MDEC(h263,  "H.263", AV_CODEC_ID_H263,       NULL);
 M2MDEC(vc1 ,  "VC1",   AV_CODEC_ID_VC1,        NULL);
+M2MDEC(wmv3,  "WMV3",  AV_CODEC_ID_WMV3,       NULL);
+M2MDEC(vp6,   "VP6",   AV_CODEC_ID_VP6,        NULL);
+M2MDEC(vp6f,  "VP6F",  AV_CODEC_ID_VP6F,       NULL);
 M2MDEC(vp8,   "VP8",   AV_CODEC_ID_VP8,        NULL);
 M2MDEC(vp9,   "VP9",   AV_CODEC_ID_VP9,        NULL);
+M2MDEC(rv30,  "RealVideo 3.0", AV_CODEC_ID_RV30, NULL);
+M2MDEC(rv40,  "RealVideo 4.0", AV_CODEC_ID_RV40, NULL);
+M2MDEC(cavs,  "AVS/AVS+", AV_CODEC_ID_CAVS,     NULL);
+M2MDEC(avs2,  "AVS2",  AV_CODEC_ID_AVS2,       NULL);

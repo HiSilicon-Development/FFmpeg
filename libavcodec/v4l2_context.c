@@ -28,6 +28,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include "libavutil/mem.h"
+#include "libavutil/time.h"
 #include "libavcodec/avcodec.h"
 #include "decode.h"
 #include "v4l2_buffers.h"
@@ -47,6 +48,11 @@ static inline V4L2m2mContext *ctx_to_m2mctx(V4L2Context *ctx)
     return V4L2_TYPE_IS_OUTPUT(ctx->type) ?
         container_of(ctx, V4L2m2mContext, output) :
         container_of(ctx, V4L2m2mContext, capture);
+}
+
+static enum v4l2_memory v4l2_context_memory(const V4L2Context *ctx)
+{
+    return ctx->memory ? ctx->memory : V4L2_MEMORY_MMAP;
 }
 
 static inline AVCodecContext *logger(V4L2Context *ctx)
@@ -87,10 +93,12 @@ static inline unsigned int v4l2_resolution_changed(V4L2Context *ctx, struct v4l2
     struct v4l2_format *fmt1 = &ctx->format;
     int ret =  V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ?
         fmt1->fmt.pix_mp.width != fmt2->fmt.pix_mp.width ||
-        fmt1->fmt.pix_mp.height != fmt2->fmt.pix_mp.height
+        fmt1->fmt.pix_mp.height != fmt2->fmt.pix_mp.height ||
+        fmt1->fmt.pix_mp.pixelformat != fmt2->fmt.pix_mp.pixelformat
         :
         fmt1->fmt.pix.width != fmt2->fmt.pix.width ||
-        fmt1->fmt.pix.height != fmt2->fmt.pix.height;
+        fmt1->fmt.pix.height != fmt2->fmt.pix.height ||
+        fmt1->fmt.pix.pixelformat != fmt2->fmt.pix.pixelformat;
 
     if (ret)
         av_log(logger(ctx), AV_LOG_DEBUG, "%s changed (%dx%d) -> (%dx%d)\n",
@@ -109,12 +117,14 @@ static inline int v4l2_type_supported(V4L2Context *ctx)
         ctx->type == V4L2_BUF_TYPE_VIDEO_OUTPUT;
 }
 
-static inline int v4l2_get_framesize_compressed(V4L2Context* ctx, int width, int height)
+static inline uint32_t v4l2_get_framesize_compressed(V4L2Context *ctx, int width, int height)
 {
     V4L2m2mContext *s = ctx_to_m2mctx(ctx);
     const int SZ_4K = 0x1000;
     int size;
 
+    if (ctx->sizeimage)
+        return ctx->sizeimage;
     if (s->avctx && av_codec_is_decoder(s->avctx->codec))
         return ((width * height * 3 / 2) / 2) + 128;
 
@@ -202,25 +212,61 @@ static int v4l2_handle_event(V4L2Context *ctx)
     }
 
     if (v4l2_resolution_changed(&s->capture, &cap_fmt)) {
+        enum AVPixelFormat av_fmt = ff_v4l2_format_v4l2_to_avfmt(
+            v4l2_format_fourcc(&cap_fmt), AV_CODEC_ID_RAWVIDEO);
+
         s->capture.height = v4l2_get_height(&cap_fmt);
         s->capture.width = v4l2_get_width(&cap_fmt);
         s->capture.sample_aspect_ratio = v4l2_get_sar(&s->capture);
+        if (av_fmt != AV_PIX_FMT_NONE) {
+            s->capture.av_pix_fmt = av_fmt;
+            if (s->avctx)
+                s->avctx->pix_fmt = av_fmt;
+        }
     } else {
         v4l2_start_decode(ctx);
         return 0;
     }
 
-    s->reinit = 1;
+    {
+        struct v4l2_selection sel = {
+            .type   = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+            .target = V4L2_SEL_TGT_COMPOSE,
+        };
+        int was_draining = s->draining;
+        s->reinit = 1;
 
-    if (s->avctx)
-        ret = ff_set_dimensions(s->avctx, s->capture.width, s->capture.height);
-    if (ret < 0)
-        av_log(logger(ctx), AV_LOG_WARNING, "update avcodec height and width\n");
+        ret = ff_v4l2_m2m_codec_reinit(s);
+        if (ret) {
+            av_log(logger(ctx), AV_LOG_ERROR, "v4l2_m2m_codec_reinit\n");
+            return AVERROR(EINVAL);
+        }
 
-    ret = ff_v4l2_m2m_codec_reinit(s);
-    if (ret) {
-        av_log(logger(ctx), AV_LOG_ERROR, "v4l2_m2m_codec_reinit\n");
-        return AVERROR(EINVAL);
+        if (!ioctl(s->fd, VIDIOC_G_SELECTION, &sel) &&
+            sel.r.width > 0 && sel.r.height > 0 &&
+            sel.r.width <= s->capture.width &&
+            sel.r.height <= s->capture.height) {
+            s->capture.width = sel.r.width;
+            s->capture.height = sel.r.height;
+        }
+        if (s->avctx)
+            ret = ff_set_dimensions(s->avctx, s->capture.width, s->capture.height);
+        if (ret < 0)
+            av_log(logger(ctx), AV_LOG_WARNING, "update avcodec height and width\n");
+
+        if (was_draining) {
+            s->draining = 1;
+            ret = ff_v4l2_context_init(&s->capture);
+            if (ret) {
+                av_log(logger(ctx), AV_LOG_ERROR, "can't request capture buffers\n");
+                return AVERROR(ENOMEM);
+            }
+            ret = ff_v4l2_context_set_status(&s->capture, VIDIOC_STREAMON);
+            if (ret) {
+                av_log(logger(ctx), AV_LOG_ERROR, "capture VIDIOC_STREAMON\n");
+                return ret;
+            }
+        }
     }
 
     /* reinit executed */
@@ -267,10 +313,38 @@ static int v4l2_stop_encode(V4L2Context *ctx)
     return 0;
 }
 
+static int v4l2_dqbuf(V4L2Context *ctx, V4L2Buffer **out)
+{
+    struct v4l2_plane planes[VIDEO_MAX_PLANES] = { 0 };
+    struct v4l2_buffer buf = {
+        .memory = v4l2_context_memory(ctx),
+        .type   = ctx->type,
+    };
+    V4L2Buffer *avbuf;
+
+    if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
+        buf.length = VIDEO_MAX_PLANES;
+        buf.m.planes = planes;
+    }
+    if (ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_DQBUF, &buf) < 0)
+        return AVERROR(errno);
+    if (!ctx->buffers || buf.index >= ctx->num_buffers)
+        return AVERROR(EIO);
+
+    avbuf = &ctx->buffers[buf.index];
+    av_frame_free(&avbuf->imported_frame);
+    avbuf->buf = buf;
+    if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
+        memcpy(avbuf->planes, planes, sizeof(planes));
+        avbuf->buf.m.planes = avbuf->planes;
+    }
+    avbuf->status = V4L2BUF_AVAILABLE;
+    *out = avbuf;
+    return 0;
+}
+
 static V4L2Buffer* v4l2_dequeue_v4l2buf(V4L2Context *ctx, int timeout)
 {
-    struct v4l2_plane planes[VIDEO_MAX_PLANES];
-    struct v4l2_buffer buf = { 0 };
     V4L2Buffer *avbuf;
     struct pollfd pfd = {
         .events =  POLLIN | POLLRDNORM | POLLPRI | POLLOUT | POLLWRNORM, /* default blocking capture */
@@ -310,9 +384,12 @@ start:
     if (V4L2_TYPE_IS_OUTPUT(ctx->type))
         pfd.events =  POLLOUT | POLLWRNORM;
     else {
-        /* no need to listen to requests for more input while draining */
-        if (ctx_to_m2mctx(ctx)->draining)
-            pfd.events =  POLLIN | POLLRDNORM | POLLPRI;
+        /* Independent JPEG pictures have no delayed output and must wait for
+         * their capture completion, not merely an available input buffer. */
+        if (ctx_to_m2mctx(ctx)->draining ||
+            (logger(ctx)->codec_id == AV_CODEC_ID_MJPEG &&
+             av_codec_is_decoder(logger(ctx)->codec)))
+            pfd.events = POLLIN | POLLRDNORM | POLLPRI;
     }
 
     for (;;) {
@@ -341,6 +418,8 @@ start:
         else
             av_log(logger(ctx), AV_LOG_WARNING, "%s POLLERR\n", ctx->name);
 
+        if (!V4L2_TYPE_IS_OUTPUT(ctx->type) && ctx_to_m2mctx(ctx)->draining)
+            ctx->done = 1;
         return NULL;
     }
 
@@ -356,8 +435,13 @@ start:
             /* if re-init was successful drop the buffer (if there was one)
              * since we had to reconfigure capture (unmap all buffers)
              */
+            if (!V4L2_TYPE_IS_OUTPUT(ctx->type) && ctx_to_m2mctx(ctx)->draining)
+                goto start;
             return NULL;
         }
+        if (!V4L2_TYPE_IS_OUTPUT(ctx->type) && ctx_to_m2mctx(ctx)->draining &&
+            !ctx->done && !(pfd.revents & (POLLIN | POLLRDNORM)))
+            goto start;
     }
 
     /* 2. dequeue the buffer */
@@ -376,46 +460,33 @@ start:
         }
 
 dequeue:
-        memset(&buf, 0, sizeof(buf));
-        buf.memory = V4L2_MEMORY_MMAP;
-        buf.type = ctx->type;
-        if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
-            memset(planes, 0, sizeof(planes));
-            buf.length = VIDEO_MAX_PLANES;
-            buf.m.planes = planes;
-        }
-
-        ret = ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_DQBUF, &buf);
-        if (ret) {
-            if (errno != EAGAIN) {
+        ret = v4l2_dqbuf(ctx, &avbuf);
+        if (ret < 0) {
+            if (ret != AVERROR(EAGAIN)) {
                 ctx->done = 1;
-                if (errno != EPIPE)
+                if (ret != AVERROR(EPIPE))
                     av_log(logger(ctx), AV_LOG_DEBUG, "%s VIDIOC_DQBUF, errno (%s)\n",
-                        ctx->name, av_err2str(AVERROR(errno)));
+                           ctx->name, av_err2str(ret));
+            } else if (!V4L2_TYPE_IS_OUTPUT(ctx->type) &&
+                       ctx_to_m2mctx(ctx)->draining && timeout != 0) {
+                goto start;
             }
             return NULL;
         }
 
         if (ctx_to_m2mctx(ctx)->draining && !V4L2_TYPE_IS_OUTPUT(ctx->type)) {
-            int bytesused = V4L2_TYPE_IS_MULTIPLANAR(buf.type) ?
-                            buf.m.planes[0].bytesused : buf.bytesused;
+            int bytesused = V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ?
+                            avbuf->planes[0].bytesused : avbuf->buf.bytesused;
             if (bytesused == 0) {
                 ctx->done = 1;
                 return NULL;
             }
 #ifdef V4L2_BUF_FLAG_LAST
-            if (buf.flags & V4L2_BUF_FLAG_LAST)
+            if (avbuf->buf.flags & V4L2_BUF_FLAG_LAST)
                 ctx->done = 1;
 #endif
         }
 
-        avbuf = &ctx->buffers[buf.index];
-        avbuf->status = V4L2BUF_AVAILABLE;
-        avbuf->buf = buf;
-        if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
-            memcpy(avbuf->planes, planes, sizeof(planes));
-            avbuf->buf.m.planes = avbuf->planes;
-        }
         return avbuf;
     }
 
@@ -444,7 +515,7 @@ static V4L2Buffer* v4l2_getfree_v4l2buf(V4L2Context *ctx)
 static int v4l2_release_buffers(V4L2Context* ctx)
 {
     struct v4l2_requestbuffers req = {
-        .memory = V4L2_MEMORY_MMAP,
+        .memory = v4l2_context_memory(ctx),
         .type = ctx->type,
         .count = 0, /* 0 -> unmaps buffers from the driver */
     };
@@ -452,6 +523,8 @@ static int v4l2_release_buffers(V4L2Context* ctx)
 
     for (i = 0; i < ctx->num_buffers; i++) {
         V4L2Buffer *buffer = &ctx->buffers[i];
+
+        av_frame_free(&buffer->imported_frame);
 
         for (j = 0; j < buffer->num_planes; j++) {
             struct V4L2Plane_info *p = &buffer->plane_info[j];
@@ -471,18 +544,50 @@ static inline int v4l2_try_raw_format(V4L2Context* ctx, enum AVPixelFormat pixfm
     int ret;
 
     v4l2_fmt = ff_v4l2_format_avfmt_to_v4l2(pixfmt);
+#ifdef V4L2_PIX_FMT_NV12M
+    if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type) &&
+        pixfmt == AV_PIX_FMT_NV12)
+        v4l2_fmt = V4L2_PIX_FMT_NV12M;
+#endif
+#ifdef V4L2_PIX_FMT_NV21M
+    if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type) &&
+        pixfmt == AV_PIX_FMT_NV21)
+        v4l2_fmt = V4L2_PIX_FMT_NV21M;
+#endif
     if (!v4l2_fmt)
         return AVERROR(EINVAL);
 
-    if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type))
+    if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
         fmt->fmt.pix_mp.pixelformat = v4l2_fmt;
-    else
+        if (ctx->bytesperline &&
+            (pixfmt == AV_PIX_FMT_NV12 || pixfmt == AV_PIX_FMT_NV21)) {
+            fmt->fmt.pix_mp.plane_fmt[0].bytesperline = ctx->bytesperline;
+            fmt->fmt.pix_mp.plane_fmt[1].bytesperline = ctx->bytesperline;
+        }
+    } else {
         fmt->fmt.pix.pixelformat = v4l2_fmt;
+        if (ctx->bytesperline)
+            fmt->fmt.pix.bytesperline = ctx->bytesperline;
+    }
 
     fmt->type = ctx->type;
+    if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
+        fmt->fmt.pix_mp.width = ctx->width;
+        fmt->fmt.pix_mp.height = ctx->height;
+    } else {
+        fmt->fmt.pix.width = ctx->width;
+        fmt->fmt.pix.height = ctx->height;
+    }
 
     ret = ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_TRY_FMT, fmt);
     if (ret)
+        return AVERROR(EINVAL);
+
+    /* TRY_FMT may silently substitute a different memory layout. */
+    if (ff_v4l2_format_v4l2_to_avfmt(
+            V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ?
+            fmt->fmt.pix_mp.pixelformat : fmt->fmt.pix.pixelformat,
+            AV_CODEC_ID_RAWVIDEO) != pixfmt)
         return AVERROR(EINVAL);
 
     return 0;
@@ -499,8 +604,10 @@ static int v4l2_get_raw_format(V4L2Context* ctx, enum AVPixelFormat *p)
 
     if (pixfmt != AV_PIX_FMT_NONE) {
         ret = v4l2_try_raw_format(ctx, pixfmt);
-        if (!ret)
+        if (!ret) {
+            *p = pixfmt;
             return 0;
+        }
     }
 
     for (;;) {
@@ -526,15 +633,9 @@ static int v4l2_get_raw_format(V4L2Context* ctx, enum AVPixelFormat *p)
 static int v4l2_get_coded_format(V4L2Context* ctx, uint32_t *p)
 {
     struct v4l2_fmtdesc fdesc;
-    uint32_t v4l2_fmt;
     int ret;
 
-    /* translate to a valid v4l2 format */
-    v4l2_fmt = ff_v4l2_format_avcodec_to_v4l2(ctx->av_codec_id);
-    if (!v4l2_fmt)
-        return AVERROR(EINVAL);
-
-    /* check if the driver supports this format */
+    /* Match the driver's coded fourcc, including codec format aliases. */
     memset(&fdesc, 0, sizeof(fdesc));
     fdesc.type = ctx->type;
 
@@ -543,13 +644,14 @@ static int v4l2_get_coded_format(V4L2Context* ctx, uint32_t *p)
         if (ret)
             return AVERROR(EINVAL);
 
-        if (fdesc.pixelformat == v4l2_fmt)
+        if (ff_v4l2_format_v4l2_to_avcodec(fdesc.pixelformat) == ctx->av_codec_id &&
+            (fdesc.pixelformat != V4L2_PIX_FMT_HISTB_RV30 || V4L2_TYPE_IS_OUTPUT(ctx->type)))
             break;
 
         fdesc.index++;
     }
 
-    *p = v4l2_fmt;
+    *p = fdesc.pixelformat;
 
     return 0;
 }
@@ -607,8 +709,10 @@ int ff_v4l2_context_enqueue_packet(V4L2Context* ctx, const AVPacket* pkt)
 
     if (!pkt->size) {
         ret = v4l2_stop_decode(ctx);
-        if (ret)
+        if (ret) {
             av_log(logger(ctx), AV_LOG_ERROR, "%s stop_decode\n", ctx->name);
+            return ret;
+        }
         s->draining = 1;
         return 0;
     }
@@ -622,6 +726,36 @@ int ff_v4l2_context_enqueue_packet(V4L2Context* ctx, const AVPacket* pkt)
         return ret;
 
     return ff_v4l2_buffer_enqueue(avbuf);
+}
+
+int ff_v4l2_context_wait_buffer(V4L2Context *ctx, V4L2Buffer **buf, int timeout_ms)
+{
+    struct pollfd pfd = {
+        .fd = ctx_to_m2mctx(ctx)->fd,
+        .events = V4L2_TYPE_IS_OUTPUT(ctx->type) ? POLLOUT : POLLIN,
+    };
+    int64_t deadline = av_gettime_relative() + 1000LL * timeout_ms;
+
+    for (;;) {
+        int ret = v4l2_dqbuf(ctx, buf);
+        int64_t remaining;
+
+        if (ret != AVERROR(EAGAIN) && ret != AVERROR(EINTR))
+            return ret;
+        remaining = deadline - av_gettime_relative();
+        if (remaining <= 0)
+            return AVERROR(ETIMEDOUT);
+        ret = poll(&pfd, 1, (remaining + 999) / 1000);
+        if (ret < 0) {
+            if (errno == EINTR)
+                continue;
+            return AVERROR(errno);
+        }
+        if (!ret)
+            return AVERROR(ETIMEDOUT);
+        if (!(pfd.revents & pfd.events))
+            return AVERROR(EIO);
+    }
 }
 
 int ff_v4l2_context_dequeue_frame(V4L2Context* ctx, AVFrame* frame, int timeout)
@@ -639,6 +773,12 @@ int ff_v4l2_context_dequeue_frame(V4L2Context* ctx, AVFrame* frame, int timeout)
             return AVERROR_EOF;
 
         return AVERROR(EAGAIN);
+    }
+    if (logger(ctx)->codec_id == AV_CODEC_ID_MJPEG &&
+        (avbuf->buf.flags & V4L2_BUF_FLAG_ERROR)) {
+        av_log(logger(ctx), AV_LOG_ERROR, "JPEG hardware rejected the picture\n");
+        ff_v4l2_buffer_enqueue(avbuf);
+        return AVERROR_INVALIDDATA;
     }
 
     return ff_v4l2_buffer_buf_to_avframe(frame, avbuf);
@@ -662,6 +802,24 @@ int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt)
     }
 
     return ff_v4l2_buffer_buf_to_avpkt(pkt, avbuf);
+}
+
+static int v4l2_negotiate_format(V4L2Context *ctx, unsigned long cmd)
+{
+    int rv30_output = ctx->av_codec_id == AV_CODEC_ID_RV30 && V4L2_TYPE_IS_OUTPUT(ctx->type);
+    uint32_t requested = rv30_output ? v4l2_format_fourcc(&ctx->format) : 0;
+    int ret = ioctl(ctx_to_m2mctx(ctx)->fd, cmd, &ctx->format);
+
+    if (!ret && rv30_output) {
+        uint32_t actual = v4l2_format_fourcc(&ctx->format);
+
+        /* The private and standard RV30 fourccs use different framing. */
+        if (requested != actual && (requested == V4L2_PIX_FMT_HISTB_RV30 ||
+                                    actual == V4L2_PIX_FMT_HISTB_RV30))
+            return AVERROR(EINVAL);
+    }
+
+    return ret;
 }
 
 int ff_v4l2_context_get_format(V4L2Context* ctx, int probe)
@@ -688,12 +846,12 @@ int ff_v4l2_context_get_format(V4L2Context* ctx, int probe)
     fmt.update_v4l2 = 1;
     v4l2_save_to_context(ctx, &fmt);
 
-    return ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_TRY_FMT, &ctx->format);
+    return v4l2_negotiate_format(ctx, VIDIOC_TRY_FMT);
 }
 
 int ff_v4l2_context_set_format(V4L2Context* ctx)
 {
-    return ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_S_FMT, &ctx->format);
+    return v4l2_negotiate_format(ctx, VIDIOC_S_FMT);
 }
 
 void ff_v4l2_context_release(V4L2Context* ctx)
@@ -727,7 +885,7 @@ int ff_v4l2_context_init(V4L2Context* ctx)
 
     memset(&req, 0, sizeof(req));
     req.count = ctx->num_buffers;
-    req.memory = V4L2_MEMORY_MMAP;
+    req.memory = v4l2_context_memory(ctx);
     req.type = ctx->type;
     ret = ioctl(s->fd, VIDIOC_REQBUFS, &req);
     if (ret < 0) {
@@ -735,10 +893,13 @@ int ff_v4l2_context_init(V4L2Context* ctx)
         return AVERROR(errno);
     }
 
+    if (!req.count)
+        return AVERROR(ENOMEM);
     ctx->num_buffers = req.count;
-    ctx->buffers = av_mallocz(ctx->num_buffers * sizeof(V4L2Buffer));
+    ctx->buffers = av_calloc(req.count, sizeof(*ctx->buffers));
     if (!ctx->buffers) {
-        av_log(logger(ctx), AV_LOG_ERROR, "%s malloc enomem\n", ctx->name);
+        req.count = 0;
+        ioctl(s->fd, VIDIOC_REQBUFS, &req);
         return AVERROR(ENOMEM);
     }
 

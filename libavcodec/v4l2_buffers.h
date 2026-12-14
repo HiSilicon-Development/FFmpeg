@@ -64,7 +64,10 @@ typedef struct V4L2Buffer {
     struct v4l2_plane planes[VIDEO_MAX_PLANES];
 
     int flags;
-    enum V4L2Buffer_status status;
+    atomic_int status;
+
+    /* Keep an imported DMABUF frame alive until the driver dequeues it. */
+    AVFrame *imported_frame;
 
 } V4L2Buffer;
 
