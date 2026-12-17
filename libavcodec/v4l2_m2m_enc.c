@@ -643,6 +643,12 @@ static int v4l2_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
     if (ret != AVERROR(EAGAIN))
         av_frame_unref(frame);
 
+    if (frame && ret == AVERROR_INVALIDDATA) {
+        av_log(avctx, AV_LOG_WARNING,
+               "Dropping corrupted hardware input frame\n");
+        return AVERROR(EAGAIN);
+    }
+
     if (ret < 0 && ret != AVERROR(EAGAIN))
         return ret;
 
