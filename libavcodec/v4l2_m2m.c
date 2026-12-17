@@ -72,25 +72,32 @@ static bool v4l2_encoder_full_range(const V4L2m2mContext *s)
 }
 
 static bool v4l2_encoder_color_matches(const struct v4l2_format *requested,
-                                     const struct v4l2_format *actual)
+                                      const struct v4l2_format *actual)
 {
-    if (V4L2_TYPE_IS_MULTIPLANAR(requested->type)) {
-        const struct v4l2_pix_format_mplane *r = &requested->fmt.pix_mp;
-        const struct v4l2_pix_format_mplane *a = &actual->fmt.pix_mp;
+    const bool mplane = V4L2_TYPE_IS_MULTIPLANAR(requested->type);
+#define COLOR_FIELD(f, member) (mplane ? (f)->fmt.pix_mp.member : (f)->fmt.pix.member)
+    const unsigned int colorspace = COLOR_FIELD(actual, colorspace);
+    unsigned int ycbcr = COLOR_FIELD(actual, ycbcr_enc);
+    unsigned int xfer = COLOR_FIELD(actual, xfer_func);
 
-        return (!r->colorspace    || r->colorspace    == a->colorspace) &&
-               (!r->ycbcr_enc     || r->ycbcr_enc     == a->ycbcr_enc) &&
-               (!r->xfer_func     || r->xfer_func     == a->xfer_func) &&
-               (!r->quantization || r->quantization == a->quantization);
-    } else {
-        const struct v4l2_pix_format *r = &requested->fmt.pix;
-        const struct v4l2_pix_format *a = &actual->fmt.pix;
-
-        return (!r->colorspace    || r->colorspace    == a->colorspace) &&
-               (!r->ycbcr_enc     || r->ycbcr_enc     == a->ycbcr_enc) &&
-               (!r->xfer_func     || r->xfer_func     == a->xfer_func) &&
-               (!r->quantization || r->quantization == a->quantization);
+    /* A driver can report the colorspace's standard matrix and transfer
+     * implicitly. An unspecified colorspace is not enough to resolve them. */
+    if (colorspace != V4L2_COLORSPACE_DEFAULT) {
+        if (ycbcr == V4L2_YCBCR_ENC_DEFAULT)
+            ycbcr = V4L2_MAP_YCBCR_ENC_DEFAULT(colorspace);
+        if (xfer == V4L2_XFER_FUNC_DEFAULT)
+            xfer = V4L2_MAP_XFER_FUNC_DEFAULT(colorspace);
     }
+
+    return (!COLOR_FIELD(requested, colorspace) ||
+            COLOR_FIELD(requested, colorspace) == colorspace) &&
+           (!COLOR_FIELD(requested, ycbcr_enc) ||
+            COLOR_FIELD(requested, ycbcr_enc) == ycbcr) &&
+           (!COLOR_FIELD(requested, xfer_func) ||
+            COLOR_FIELD(requested, xfer_func) == xfer) &&
+           (!COLOR_FIELD(requested, quantization) ||
+            COLOR_FIELD(requested, quantization) == COLOR_FIELD(actual, quantization));
+#undef COLOR_FIELD
 }
 
 static void v4l2_set_encoder_color(V4L2m2mContext *s)
