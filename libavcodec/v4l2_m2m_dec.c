@@ -542,6 +542,36 @@ static av_cold int v4l2_decode_init(AVCodecContext *avctx)
     return v4l2_prepare_decoder(s);
 }
 
+static void v4l2_decode_flush(AVCodecContext *avctx)
+{
+    V4L2m2mPriv *priv = avctx->priv_data;
+    V4L2m2mContext *s = priv->context;
+
+    if (!s)
+        return;
+
+    av_packet_unref(&s->buf_pkt);
+    priv->wmv3_sequence_queued = 0;
+    priv->mpeg4_headers_queued = 0;
+
+    if (s->draining || s->output.done || s->capture.done) {
+        struct v4l2_decoder_cmd cmd = {
+            .cmd = V4L2_DEC_CMD_START,
+        };
+        int ret = ioctl(s->fd, VIDIOC_DECODER_CMD, &cmd);
+
+        if (!ret || errno == ENOTTY) {
+            s->draining = 0;
+            s->output.done = 0;
+            s->capture.done = 0;
+        } else {
+            av_log(avctx, AV_LOG_WARNING,
+                   "V4L2_DEC_CMD_START failed during flush: %s (%d)\n",
+                   strerror(errno), errno);
+        }
+    }
+}
+
 static av_cold int v4l2_decode_close(AVCodecContext *avctx)
 {
     V4L2m2mPriv *priv = avctx->priv_data;
@@ -585,6 +615,7 @@ static const AVCodecHWConfigInternal *const v4l2_m2m_dec_hw_configs[] = {
         .p.priv_class   = &v4l2_m2m_ ## NAME ## _dec_class, \
         .init           = v4l2_decode_init, \
         FF_CODEC_RECEIVE_FRAME_CB(v4l2_receive_frame), \
+        .flush          = v4l2_decode_flush, \
         .close          = v4l2_decode_close, \
         .bsfs           = bsf_name, \
         .hw_configs     = v4l2_m2m_dec_hw_configs, \
