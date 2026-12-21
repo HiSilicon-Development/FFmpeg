@@ -21,13 +21,17 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <errno.h>
 #include <linux/videodev2.h>
 #include <poll.h>
+#include <stdlib.h>
 #include <sys/ioctl.h>
 #include "config_components.h"
 #include "libavutil/intreadwrite.h"
 #include "libavutil/pixfmt.h"
 #include "libavutil/pixdesc.h"
+#include "libavutil/hwcontext.h"
+#include "libavutil/hwcontext_drm.h"
 #include "libavutil/opt.h"
 #include "libavcodec/avcodec.h"
 #include "codec_internal.h"
@@ -40,6 +44,56 @@
 #if CONFIG_MPEG1_V4L2M2M_DECODER
 #include "mpeg1_cv200.h"
 #endif
+
+static int v4l2_init_drm_hw_frames(V4L2m2mContext *s, enum AVPixelFormat sw_pix_fmt)
+{
+    AVBufferRef *dev_ref = NULL, *frames_ref;
+    AVHWFramesContext *hwfc;
+    int ret;
+
+    if (s->avctx->hw_device_ctx) {
+        AVHWDeviceContext *dev = (AVHWDeviceContext *)s->avctx->hw_device_ctx->data;
+        if (dev->type == AV_HWDEVICE_TYPE_DRM)
+            dev_ref = av_buffer_ref(s->avctx->hw_device_ctx);
+    }
+    if (!dev_ref) {
+        AVHWDeviceContext *dev;
+        AVDRMDeviceContext *drm_ctx;
+
+        dev_ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_DRM);
+        if (!dev_ref)
+            return AVERROR(ENOMEM);
+        dev = (AVHWDeviceContext *)dev_ref->data;
+        drm_ctx = dev->hwctx;
+        drm_ctx->fd = -1;
+        ret = av_hwdevice_ctx_init(dev_ref);
+        if (ret < 0) {
+            av_buffer_unref(&dev_ref);
+            return ret;
+        }
+    }
+
+    frames_ref = av_hwframe_ctx_alloc(dev_ref);
+    av_buffer_unref(&dev_ref);
+    if (!frames_ref)
+        return AVERROR(ENOMEM);
+
+    hwfc = (AVHWFramesContext *)frames_ref->data;
+    hwfc->format    = AV_PIX_FMT_DRM_PRIME;
+    hwfc->sw_format = sw_pix_fmt;
+    hwfc->width     = s->capture.width;
+    hwfc->height    = s->capture.height;
+
+    ret = av_hwframe_ctx_init(frames_ref);
+    if (ret < 0) {
+        av_buffer_unref(&frames_ref);
+        return ret;
+    }
+
+    av_buffer_unref(&s->avctx->hw_frames_ctx);
+    s->avctx->hw_frames_ctx = frames_ref;
+    return 0;
+}
 
 static int v4l2_try_start(AVCodecContext *avctx)
 {
@@ -96,6 +150,79 @@ static int v4l2_try_start(AVCodecContext *avctx)
     if (ret) {
         av_log(avctx, AV_LOG_WARNING, "VIDIOC_G_FMT ioctl\n");
         return ret;
+    }
+
+    /* Optional single-pass CAPTURE scale / NV12 override (matching v4l2request). */
+    {
+        const char *size_env = getenv("HISTB_V4L2M2M_CAPTURE_SIZE");
+        const char *nv12_env = getenv("HISTB_V4L2M2M_NV12");
+        unsigned int req_w = 0, req_h = 0;
+        int force_nv12 = nv12_env && *nv12_env && strcmp(nv12_env, "0") != 0;
+
+        if (!size_env)
+            size_env = getenv("HISTB_V4L2REQUEST_CAPTURE_SIZE");
+
+        if (size_env && *size_env) {
+            char *end = NULL;
+            unsigned long w, h;
+
+            errno = 0;
+            w = strtoul(size_env, &end, 10);
+            if (!errno && end != size_env && (*end == 'x' || *end == 'X')) {
+                const char *hs = end + 1;
+
+                errno = 0;
+                h = strtoul(hs, &end, 10);
+                if (!errno && end != hs && !*end && w > 0 && h > 0 &&
+                    w <= UINT32_MAX && h <= UINT32_MAX) {
+                    req_w = (unsigned int)w;
+                    req_h = (unsigned int)h;
+                }
+            }
+        }
+
+        if (req_w || force_nv12) {
+            struct v4l2_format try_fmt = capture->format;
+            int mp = V4L2_TYPE_IS_MULTIPLANAR(capture->type);
+            uint32_t cur_w = mp ? try_fmt.fmt.pix_mp.width : try_fmt.fmt.pix.width;
+            uint32_t cur_h = mp ? try_fmt.fmt.pix_mp.height : try_fmt.fmt.pix.height;
+            int changed = 0;
+
+            if (req_w && req_h && (req_w < cur_w || req_h < cur_h)) {
+                if (mp) {
+                    try_fmt.fmt.pix_mp.width  = req_w;
+                    try_fmt.fmt.pix_mp.height = req_h;
+                } else {
+                    try_fmt.fmt.pix.width  = req_w;
+                    try_fmt.fmt.pix.height = req_h;
+                }
+                changed = 1;
+            }
+            if (force_nv12 || changed) {
+                uint32_t cur_pf = mp ? try_fmt.fmt.pix_mp.pixelformat :
+                                       try_fmt.fmt.pix.pixelformat;
+                if (cur_pf != V4L2_PIX_FMT_NV12) {
+                    if (mp)
+                        try_fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+                    else
+                        try_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_NV12;
+                    changed = 1;
+                }
+            }
+            if (changed) {
+                if (mp) {
+                    try_fmt.fmt.pix_mp.plane_fmt[0].bytesperline = 0;
+                    try_fmt.fmt.pix_mp.plane_fmt[0].sizeimage = 0;
+                } else {
+                    try_fmt.fmt.pix.bytesperline = 0;
+                    try_fmt.fmt.pix.sizeimage = 0;
+                }
+                if (!ioctl(s->fd, VIDIOC_S_FMT, &try_fmt))
+                    capture->format = try_fmt;
+                else
+                    ioctl(s->fd, VIDIOC_G_FMT, &capture->format);
+            }
+        }
     }
 
     /* 2.1 update the AVCodecContext */
@@ -177,6 +304,12 @@ static int v4l2_try_start(AVCodecContext *avctx)
 alloc_capture:
 #endif
     /* 4. init the capture context now that we have the capture format */
+    if (avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME) {
+        ret = v4l2_init_drm_hw_frames(s, capture->av_pix_fmt);
+        if (ret < 0)
+            return ret;
+    }
+
     if (!capture->buffers) {
         ret = ff_v4l2_context_init(capture);
         if (ret) {

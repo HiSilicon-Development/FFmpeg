@@ -1371,6 +1371,22 @@ static enum AVPixelFormat get_format(AVCodecContext *s, const enum AVPixelFormat
                 dp->hwaccel_output_format == *p ||
                 !(av_pix_fmt_desc_get(dp->hwaccel_output_format)->flags & AV_PIX_FMT_FLAG_HWACCEL))
                 break;
+        } else if (dp->hwaccel_output_format == *p) {
+            /* Honor explicit -hwaccel_output_format for decoders that export
+             * hardware frames internally (e.g. V4L2 M2M DRM_PRIME) without
+             * requiring an external AVHWDeviceContext. */
+            for (int i = 0;; i++) {
+                config = avcodec_get_hw_config(s->codec, i);
+                if (!config)
+                    break;
+                if ((config->methods & AV_CODEC_HW_CONFIG_METHOD_INTERNAL) &&
+                    config->pix_fmt == *p) {
+                    dp->hwaccel_pix_fmt = *p;
+                    break;
+                }
+            }
+            if (dp->hwaccel_pix_fmt != AV_PIX_FMT_NONE)
+                break;
         }
     }
 

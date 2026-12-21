@@ -1288,6 +1288,17 @@ static int v4l2_buffer_buf_to_drmframe(AVFrame *frame, V4L2Buffer *avbuf)
         return ret;
     }
 
+    {
+        V4L2m2mContext *s = buf_to_m2mctx(avbuf);
+        if (s->avctx && s->avctx->hw_frames_ctx) {
+            frame->hw_frames_ctx = av_buffer_ref(s->avctx->hw_frames_ctx);
+            if (!frame->hw_frames_ctx) {
+                av_buffer_unref(&frame->buf[0]);
+                return AVERROR(ENOMEM);
+            }
+        }
+    }
+
     frame->data[0] = (uint8_t *)desc;
     frame->format = AV_PIX_FMT_DRM_PRIME;
     return 0;
