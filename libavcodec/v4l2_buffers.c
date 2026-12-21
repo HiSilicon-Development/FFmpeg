@@ -547,6 +547,101 @@ static int v4l2_buffer_swframe_nv12_to_buf(const AVFrame *frame,
     return 0;
 }
 
+static int v4l2_buffer_swframe_yuv420_to_buf(const AVFrame *frame,
+                                              V4L2Buffer *out,
+                                              uint32_t pixel_format)
+{
+    const struct v4l2_format *fmt = &out->context->format;
+    const int is_mplane = V4L2_TYPE_IS_MULTIPLANAR(fmt->type);
+    uint8_t *dst = out->plane_info[0].mm_addr;
+    unsigned int src_width, src_height, src_chroma_width, src_chroma_rows;
+    unsigned int dst_width = is_mplane ? fmt->fmt.pix_mp.width : fmt->fmt.pix.width;
+    unsigned int dst_height = is_mplane ? fmt->fmt.pix_mp.height : fmt->fmt.pix.height;
+    uint32_t dst_sizeimage = is_mplane ? fmt->fmt.pix_mp.plane_fmt[0].sizeimage :
+                                         fmt->fmt.pix.sizeimage;
+    unsigned int dst_chroma_rows;
+    size_t dst_stride, dst_c_stride, luma_size, chroma_size, image_size;
+    int p1 = (pixel_format == V4L2_PIX_FMT_YVU420) ? 2 : 1;
+    int p2 = (pixel_format == V4L2_PIX_FMT_YVU420) ? 1 : 2;
+    unsigned int y;
+    int ret;
+
+    if (out->num_planes != 1 || frame->format != AV_PIX_FMT_YUV420P ||
+        frame->width <= 0 || frame->height <= 0 ||
+        frame->width != out->context->width ||
+        frame->height != out->context->height)
+        return AVERROR(EINVAL);
+
+    src_width = frame->width;
+    src_height = frame->height;
+    if (!dst_width || !dst_height || src_width > dst_width ||
+        src_height > dst_height)
+        return AVERROR(EINVAL);
+
+    src_chroma_width = (src_width + 1) >> 1;
+    src_chroma_rows = (src_height + 1) >> 1;
+    dst_chroma_rows = (dst_height + 1) >> 1;
+    if (!dst || out->plane_info[0].bytesperline <= 0)
+        return AVERROR(EINVAL);
+    dst_stride = out->plane_info[0].bytesperline;
+    if (dst_stride & 1)
+        return AVERROR(EINVAL);
+    dst_c_stride = dst_stride >> 1;
+    if (dst_stride < dst_width || dst_c_stride < ((dst_width + 1) >> 1) ||
+        dst_height > SIZE_MAX / dst_stride ||
+        dst_chroma_rows > SIZE_MAX / dst_c_stride)
+        return AVERROR(EINVAL);
+
+    luma_size = dst_stride * dst_height;
+    chroma_size = dst_c_stride * dst_chroma_rows;
+    if (chroma_size > (SIZE_MAX - luma_size) / 2)
+        return AVERROR(EINVAL);
+    image_size = luma_size + chroma_size * 2;
+    if (out->plane_info[0].length > UINT32_MAX)
+        return AVERROR(EINVAL);
+    if (dst_sizeimage < image_size ||
+        dst_sizeimage > out->plane_info[0].length)
+        return AVERROR(ENOSPC);
+
+    ret = v4l2_frame_plane_bounds(frame, 0, src_width, src_height);
+    if (ret < 0)
+        return ret;
+    ret = v4l2_frame_plane_bounds(frame, p1, src_chroma_width, src_chroma_rows);
+    if (ret < 0)
+        return ret;
+    ret = v4l2_frame_plane_bounds(frame, p2, src_chroma_width, src_chroma_rows);
+    if (ret < 0)
+        return ret;
+
+    if (dst_stride != src_width || dst_height != src_height ||
+        dst_sizeimage != image_size)
+        memset(dst, 0, dst_sizeimage);
+    for (y = 0; y < src_height; y++)
+        memcpy(dst + y * dst_stride,
+               frame->data[0] + (ptrdiff_t)y * frame->linesize[0],
+               src_width);
+    dst += luma_size;
+    for (y = 0; y < src_chroma_rows; y++)
+        memcpy(dst + y * dst_c_stride,
+               frame->data[p1] + (ptrdiff_t)y * frame->linesize[p1],
+               src_chroma_width);
+    dst += chroma_size;
+    for (y = 0; y < src_chroma_rows; y++)
+        memcpy(dst + y * dst_c_stride,
+               frame->data[p2] + (ptrdiff_t)y * frame->linesize[p2],
+               src_chroma_width);
+
+    if (is_mplane) {
+        out->planes[0].data_offset = 0;
+        out->planes[0].bytesused = dst_sizeimage;
+        out->planes[0].length = out->plane_info[0].length;
+    } else {
+        out->buf.bytesused = dst_sizeimage;
+        out->buf.length = out->plane_info[0].length;
+    }
+    return 0;
+}
+
 static int v4l2_buffer_buf_to_swframe(AVFrame *frame, V4L2Buffer *avbuf)
 {
     int i, ret;
@@ -716,6 +811,10 @@ static int v4l2_buffer_swframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
          pixel_format == V4L2_PIX_FMT_NV21) &&
         out->num_planes == 1)
         return v4l2_buffer_swframe_nv12_to_buf(frame, out, pixel_format);
+    if ((pixel_format == V4L2_PIX_FMT_YUV420 ||
+         pixel_format == V4L2_PIX_FMT_YVU420) &&
+        out->num_planes == 1)
+        return v4l2_buffer_swframe_yuv420_to_buf(frame, out, pixel_format);
     if (pixel_format == V4L2_PIX_FMT_NV12M ||
         pixel_format == V4L2_PIX_FMT_NV21M) {
         const struct v4l2_pix_format_mplane *pix = &fmt.fmt.pix_mp;
@@ -828,6 +927,13 @@ static int v4l2_buffer_drmframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
     bool mplane = V4L2_TYPE_IS_MULTIPLANAR(out->buf.type);
     const uint32_t fourcc = v4l2_format_fourcc(&out->context->format);
     const bool nv21 = fourcc == V4L2_PIX_FMT_NV21 || fourcc == V4L2_PIX_FMT_NV21M;
+    const bool yuyv = fourcc == V4L2_PIX_FMT_YUYV;
+    const bool yvyu = fourcc == V4L2_PIX_FMT_YVYU;
+    const bool packed_422 = yuyv || yvyu;
+    const uint32_t expected_drm_fmt = yuyv ? MKTAG('Y', 'U', 'Y', 'V') :
+                                      yvyu ? MKTAG('Y', 'V', 'Y', 'U') :
+                                      nv21 ? MKTAG('N', 'V', '2', '1') :
+                                             MKTAG('N', 'V', '1', '2');
 
     if (frame->format != AV_PIX_FMT_DRM_PRIME ||
         v4l2_context_memory(out->context) != V4L2_MEMORY_DMABUF ||
@@ -859,8 +965,16 @@ static int v4l2_buffer_drmframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
         return AVERROR(EINVAL);
     layer = &desc->layers[0];
     object = &desc->objects[0];
-    /* Chroma byte order must match the negotiated format; both are linear. */
-    if (layer->format != (nv21 ? MKTAG('N', 'V', '2', '1') : MKTAG('N', 'V', '1', '2')) ||
+    if (packed_422) {
+        if (layer->format != expected_drm_fmt ||
+            layer->nb_planes != 1 ||
+            object->fd < 0 || object->format_modifier != 0 ||
+            layer->planes[0].object_index != 0) {
+            av_log(logger(out), AV_LOG_DEBUG,
+                   "v4l2: packed 422 DRM descriptor layout rejected\n");
+            return AVERROR(EINVAL);
+        }
+    } else if (layer->format != expected_drm_fmt ||
         layer->nb_planes != 2 ||
         object->fd < 0 || object->format_modifier != 0 ||
         layer->planes[0].object_index != 0 ||
@@ -869,6 +983,53 @@ static int v4l2_buffer_drmframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
         av_log(logger(out), AV_LOG_DEBUG,
                "v4l2: DRM descriptor layout rejected\n");
         return AVERROR(EINVAL);
+    }
+
+    if (packed_422) {
+        if (mplane) {
+            if (out->num_planes != 1)
+                return AVERROR(EINVAL);
+            pix_mp = &out->context->format.fmt.pix_mp;
+            y_size = pix_mp->plane_fmt[0].sizeimage;
+            c_size = 0;
+            if (pix_mp->plane_fmt[0].bytesperline <= 0 ||
+                layer->planes[0].pitch != pix_mp->plane_fmt[0].bytesperline ||
+                object->size > UINT32_MAX ||
+                object->size < y_size ||
+                layer->planes[0].offset > object->size - y_size)
+                return AVERROR(EINVAL);
+        } else {
+            if (out->num_planes != 1)
+                return AVERROR(EINVAL);
+            pix = &out->context->format.fmt.pix;
+            y_size = (size_t)pix->bytesperline * pix->height;
+            c_size = 0;
+            if (layer->planes[0].offset != 0 ||
+                layer->planes[0].pitch != (unsigned int)pix->bytesperline ||
+                object->size < y_size ||
+                object->size > UINT32_MAX)
+                return AVERROR(EINVAL);
+        }
+
+        hold = av_frame_clone(frame);
+        if (!hold)
+            return AVERROR(ENOMEM);
+        av_frame_free(&out->imported_frame);
+        out->imported_frame = hold;
+
+        if (mplane) {
+            out->planes[0].m.fd = object->fd;
+            out->planes[0].data_offset = layer->planes[0].offset;
+            out->planes[0].bytesused = layer->planes[0].offset + y_size;
+            out->planes[0].length = object->size;
+            out->buf.length = 1;
+            out->buf.m.planes = out->planes;
+        } else {
+            out->buf.m.fd = object->fd;
+            out->buf.length = object->size;
+            out->buf.bytesused = y_size;
+        }
+        return 0;
     }
 
     if (mplane) {

@@ -700,7 +700,10 @@ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
         if (!avctx->hw_frames_ctx)
             return AVERROR(EINVAL);
         frames = (AVHWFramesContext *)avctx->hw_frames_ctx->data;
-        if (frames->sw_format != AV_PIX_FMT_NV12 && frames->sw_format != AV_PIX_FMT_NV21)
+        if (frames->sw_format != AV_PIX_FMT_NV12 &&
+            frames->sw_format != AV_PIX_FMT_NV21 &&
+            frames->sw_format != AV_PIX_FMT_YUYV422 &&
+            frames->sw_format != AV_PIX_FMT_YVYU422)
             return AVERROR(EINVAL);
         output->av_pix_fmt = frames->sw_format;
         output->memory = V4L2_MEMORY_DMABUF;
