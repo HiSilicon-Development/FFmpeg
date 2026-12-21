@@ -32,6 +32,7 @@
 #include "libavcodec/avcodec.h"
 #include "codec_internal.h"
 #include "libavcodec/decode.h"
+#include "hwconfig.h"
 
 #include "v4l2_context.h"
 #include "v4l2_m2m.h"
@@ -98,8 +99,29 @@ static int v4l2_try_start(AVCodecContext *avctx)
     }
 
     /* 2.1 update the AVCodecContext */
-    avctx->pix_fmt = ff_v4l2_format_v4l2_to_avfmt(capture->format.fmt.pix_mp.pixelformat, AV_CODEC_ID_RAWVIDEO);
-    capture->av_pix_fmt = avctx->pix_fmt;
+    {
+        uint32_t v4l2_pixfmt = V4L2_TYPE_IS_MULTIPLANAR(capture->type) ?
+                               capture->format.fmt.pix_mp.pixelformat :
+                               capture->format.fmt.pix.pixelformat;
+        enum AVPixelFormat sw_pix_fmt =
+            ff_v4l2_format_v4l2_to_avfmt(v4l2_pixfmt, AV_CODEC_ID_RAWVIDEO);
+        enum AVPixelFormat pix_fmts[3];
+        int n = 0;
+
+        capture->av_pix_fmt = sw_pix_fmt;
+        avctx->sw_pix_fmt = sw_pix_fmt;
+        if (avctx->codec_id != AV_CODEC_ID_VP6 &&
+            avctx->codec_id != AV_CODEC_ID_VP6F &&
+            ff_v4l2_buffer_can_export_drm(sw_pix_fmt))
+            pix_fmts[n++] = AV_PIX_FMT_DRM_PRIME;
+        pix_fmts[n++] = sw_pix_fmt;
+        pix_fmts[n]   = AV_PIX_FMT_NONE;
+
+        ret = ff_get_format(avctx, pix_fmts);
+        if (ret < 0)
+            return ret;
+        avctx->pix_fmt = ret;
+    }
 #if CONFIG_AVS2_V4L2M2M_DECODER || CONFIG_CAVS_V4L2M2M_DECODER
     if (avctx->codec_id == AV_CODEC_ID_AVS2 || avctx->codec_id == AV_CODEC_ID_CAVS) {
         capture->width  = V4L2_TYPE_IS_MULTIPLANAR(capture->type) ?
@@ -492,7 +514,8 @@ static av_cold int v4l2_decode_init(AVCodecContext *avctx)
     output->av_pix_fmt  = AV_PIX_FMT_NONE;
 
     capture->av_codec_id = AV_CODEC_ID_RAWVIDEO;
-    capture->av_pix_fmt = avctx->pix_fmt;
+    capture->av_pix_fmt = avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME ?
+                          AV_PIX_FMT_NONE : avctx->pix_fmt;
 
     s->avctx = avctx;
 #if CONFIG_VP6_V4L2M2M_DECODER || CONFIG_VP6F_V4L2M2M_DECODER
@@ -546,6 +569,11 @@ static const AVOption options[] = {
         .version    = LIBAVUTIL_VERSION_INT, \
     };
 
+static const AVCodecHWConfigInternal *const v4l2_m2m_dec_hw_configs[] = {
+    HW_CONFIG_INTERNAL(DRM_PRIME),
+    NULL
+};
+
 #define M2MDEC(NAME, LONGNAME, CODEC, bsf_name) \
     M2MDEC_CLASS(NAME) \
     const FFCodec ff_ ## NAME ## _v4l2m2m_decoder = { \
@@ -559,6 +587,7 @@ static const AVOption options[] = {
         FF_CODEC_RECEIVE_FRAME_CB(v4l2_receive_frame), \
         .close          = v4l2_decode_close, \
         .bsfs           = bsf_name, \
+        .hw_configs     = v4l2_m2m_dec_hw_configs, \
         .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING, \
         .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | \
                           FF_CODEC_CAP_INIT_CLEANUP, \

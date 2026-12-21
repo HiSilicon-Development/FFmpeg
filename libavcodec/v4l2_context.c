@@ -220,8 +220,12 @@ static int v4l2_handle_event(V4L2Context *ctx)
         s->capture.sample_aspect_ratio = v4l2_get_sar(&s->capture);
         if (av_fmt != AV_PIX_FMT_NONE) {
             s->capture.av_pix_fmt = av_fmt;
-            if (s->avctx)
-                s->avctx->pix_fmt = av_fmt;
+            if (s->avctx) {
+                s->avctx->sw_pix_fmt = av_fmt;
+                if (s->avctx->pix_fmt != AV_PIX_FMT_DRM_PRIME ||
+                    !ff_v4l2_buffer_can_export_drm(av_fmt))
+                    s->avctx->pix_fmt = av_fmt;
+            }
         }
     } else {
         v4l2_start_decode(ctx);
@@ -528,6 +532,10 @@ static int v4l2_release_buffers(V4L2Context* ctx)
 
         for (j = 0; j < buffer->num_planes; j++) {
             struct V4L2Plane_info *p = &buffer->plane_info[j];
+            if (p->export_fd >= 0) {
+                close(p->export_fd);
+                p->export_fd = -1;
+            }
             if (p->mm_addr && p->length)
                 if (munmap(p->mm_addr, p->length) < 0)
                     av_log(logger(ctx), AV_LOG_ERROR, "%s unmap plane (%s))\n", ctx->name, av_err2str(AVERROR(errno)));

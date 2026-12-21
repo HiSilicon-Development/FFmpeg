@@ -50,11 +50,12 @@ typedef struct V4L2Buffer {
     const struct V4L2m2mContext *context_ref;
     atomic_uint context_refcount;
 
-    /* keep track of the mmap address and mmap length */
+    /* keep track of the mmap address, mmap length and exported dmabuf fd */
     struct V4L2Plane_info {
         int bytesperline;
         void * mm_addr;
         size_t length;
+        int export_fd;
     } plane_info[VIDEO_MAX_PLANES];
 
     int num_planes;
@@ -133,5 +134,6 @@ int ff_v4l2_buffer_initialize(V4L2Buffer* avbuf, int index);
  */
 int ff_v4l2_buffer_enqueue(V4L2Buffer* avbuf);
 
+int ff_v4l2_buffer_can_export_drm(enum AVPixelFormat pix_fmt);
 
 #endif // AVCODEC_V4L2_BUFFERS_H

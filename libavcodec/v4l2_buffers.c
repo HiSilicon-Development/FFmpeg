@@ -37,6 +37,7 @@
 #include "libavutil/imgutils.h"
 #include "libavutil/intreadwrite.h"
 #include "libavutil/mastering_display_metadata.h"
+#include "libavutil/mem.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/refstruct.h"
 #include "decode.h"
@@ -968,14 +969,183 @@ int ff_v4l2_buffer_avframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
     return v4l2_buffer_swframe_to_buf(frame, out);
 }
 
+static uint32_t v4l2_avfmt_to_drm_fourcc(enum AVPixelFormat pix_fmt)
+{
+    switch (pix_fmt) {
+    case AV_PIX_FMT_NV12:    return MKTAG('N', 'V', '1', '2');
+    case AV_PIX_FMT_NV21:    return MKTAG('N', 'V', '2', '1');
+    case AV_PIX_FMT_YUV420P: return MKTAG('Y', 'U', '1', '2');
+    case AV_PIX_FMT_P010LE:  return MKTAG('P', '0', '1', '0');
+    default:                 return 0;
+    }
+}
+
+int ff_v4l2_buffer_can_export_drm(enum AVPixelFormat pix_fmt)
+{
+    return v4l2_avfmt_to_drm_fourcc(pix_fmt) != 0;
+}
+
+static int v4l2_buffer_export_dmabuf(V4L2Buffer *avbuf, int plane)
+{
+    struct v4l2_exportbuffer expbuf = { 0 };
+
+    if (plane < 0 || plane >= avbuf->num_planes)
+        return AVERROR(EINVAL);
+
+    if (avbuf->plane_info[plane].export_fd >= 0)
+        return avbuf->plane_info[plane].export_fd;
+
+    expbuf.type  = avbuf->buf.type;
+    expbuf.index = avbuf->buf.index;
+    expbuf.plane = plane;
+    expbuf.flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    expbuf.flags |= O_CLOEXEC;
+#endif
+
+    if (ioctl(buf_to_m2mctx(avbuf)->fd, VIDIOC_EXPBUF, &expbuf) < 0)
+        return AVERROR(errno);
+#ifndef O_CLOEXEC
+    fcntl(expbuf.fd, F_SETFD, FD_CLOEXEC);
+#endif
+
+    avbuf->plane_info[plane].export_fd = expbuf.fd;
+    return expbuf.fd;
+}
+
+static void v4l2_buffer_drm_desc_free(void *opaque, uint8_t *data)
+{
+    av_free(data);
+    v4l2_free_buffer(opaque, NULL);
+}
+
+static int v4l2_buffer_buf_to_drmframe(AVFrame *frame, V4L2Buffer *avbuf)
+{
+    V4L2Context *ctx = avbuf->context;
+    const int is_mplane = V4L2_TYPE_IS_MULTIPLANAR(ctx->type);
+    const uint32_t drm_fourcc = v4l2_avfmt_to_drm_fourcc(ctx->av_pix_fmt);
+    const unsigned int pix_h = is_mplane ? ctx->format.fmt.pix_mp.height
+                                         : ctx->format.fmt.pix.height;
+    AVDRMFrameDescriptor *desc;
+    AVDRMLayerDescriptor *layer;
+    int i, ret;
+
+    if (!drm_fourcc || avbuf->num_planes <= 0 ||
+        avbuf->num_planes > AV_DRM_MAX_PLANES)
+        return AVERROR(EINVAL);
+
+    desc = av_mallocz(sizeof(*desc));
+    if (!desc)
+        return AVERROR(ENOMEM);
+
+    desc->nb_objects = avbuf->num_planes;
+    for (i = 0; i < avbuf->num_planes; i++) {
+        ret = v4l2_buffer_export_dmabuf(avbuf, i);
+        if (ret < 0) {
+            av_free(desc);
+            return ret;
+        }
+        desc->objects[i].fd = ret;
+        desc->objects[i].size = avbuf->plane_info[i].length;
+        desc->objects[i].format_modifier = 0;
+    }
+
+    desc->nb_layers = 1;
+    layer = &desc->layers[0];
+    layer->format = drm_fourcc;
+
+    switch (ctx->av_pix_fmt) {
+    case AV_PIX_FMT_NV12:
+    case AV_PIX_FMT_NV21:
+    case AV_PIX_FMT_P010LE:
+        layer->nb_planes = 2;
+        if (avbuf->num_planes == 1) {
+            ptrdiff_t base_off = is_mplane ? avbuf->planes[0].data_offset : 0;
+            ptrdiff_t stride = avbuf->plane_info[0].bytesperline;
+
+            layer->planes[0].object_index = 0;
+            layer->planes[0].offset = base_off;
+            layer->planes[0].pitch = stride;
+            layer->planes[1].object_index = 0;
+            layer->planes[1].offset = base_off + stride * (ptrdiff_t)pix_h;
+            layer->planes[1].pitch = stride;
+        } else if (avbuf->num_planes >= 2) {
+            layer->planes[0].object_index = 0;
+            layer->planes[0].offset = avbuf->planes[0].data_offset;
+            layer->planes[0].pitch = avbuf->plane_info[0].bytesperline;
+            layer->planes[1].object_index = 1;
+            layer->planes[1].offset = avbuf->planes[1].data_offset;
+            layer->planes[1].pitch = avbuf->plane_info[1].bytesperline;
+        } else {
+            av_free(desc);
+            return AVERROR(EINVAL);
+        }
+        break;
+    case AV_PIX_FMT_YUV420P:
+        layer->nb_planes = 3;
+        if (avbuf->num_planes == 1) {
+            ptrdiff_t base_off = is_mplane ? avbuf->planes[0].data_offset : 0;
+            ptrdiff_t stride = avbuf->plane_info[0].bytesperline;
+            ptrdiff_t y_size = stride * (ptrdiff_t)pix_h;
+
+            layer->planes[0].object_index = 0;
+            layer->planes[0].offset = base_off;
+            layer->planes[0].pitch = stride;
+            layer->planes[1].object_index = 0;
+            layer->planes[1].offset = base_off + y_size;
+            layer->planes[1].pitch = stride >> 1;
+            layer->planes[2].object_index = 0;
+            layer->planes[2].offset = base_off + y_size + (y_size >> 2);
+            layer->planes[2].pitch = stride >> 1;
+        } else if (avbuf->num_planes >= 3) {
+            for (i = 0; i < 3; i++) {
+                layer->planes[i].object_index = i;
+                layer->planes[i].offset = avbuf->planes[i].data_offset;
+                layer->planes[i].pitch = avbuf->plane_info[i].bytesperline;
+            }
+        } else {
+            av_free(desc);
+            return AVERROR(EINVAL);
+        }
+        break;
+    default:
+        av_free(desc);
+        return AVERROR(EINVAL);
+    }
+
+    frame->buf[0] = av_buffer_create((uint8_t *)desc, sizeof(*desc),
+                                     v4l2_buffer_drm_desc_free, avbuf,
+                                     AV_BUFFER_FLAG_READONLY);
+    if (!frame->buf[0]) {
+        av_free(desc);
+        return AVERROR(ENOMEM);
+    }
+
+    ret = v4l2_buf_increase_ref(avbuf);
+    if (ret < 0) {
+        av_buffer_unref(&frame->buf[0]);
+        return ret;
+    }
+
+    frame->data[0] = (uint8_t *)desc;
+    frame->format = AV_PIX_FMT_DRM_PRIME;
+    return 0;
+}
+
 int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *avbuf)
 {
+    V4L2m2mContext *s = buf_to_m2mctx(avbuf);
     int ret;
 
     av_frame_unref(frame);
 
     /* 1. get references to the actual data */
-    ret = v4l2_buffer_buf_to_swframe(frame, avbuf);
+    if (s->avctx && s->avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME &&
+        avbuf->context == &s->capture &&
+        avbuf->context->av_codec_id == AV_CODEC_ID_RAWVIDEO)
+        ret = v4l2_buffer_buf_to_drmframe(frame, avbuf);
+    else
+        ret = v4l2_buffer_buf_to_swframe(frame, avbuf);
     if (ret)
         return ret;
 
@@ -1147,6 +1317,9 @@ int ff_v4l2_buffer_initialize(V4L2Buffer* avbuf, int index)
 {
     V4L2Context *ctx = avbuf->context;
     int ret, i;
+
+    for (i = 0; i < VIDEO_MAX_PLANES; i++)
+        avbuf->plane_info[i].export_fd = -1;
 
     atomic_init(&avbuf->status, V4L2BUF_AVAILABLE);
     avbuf->buf.memory = v4l2_context_memory(ctx);
