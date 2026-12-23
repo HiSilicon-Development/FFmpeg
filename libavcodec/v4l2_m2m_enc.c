@@ -320,6 +320,72 @@ static inline void v4l2_subscribe_eos_event(V4L2m2mContext *s)
                "the v4l2 driver does not support end of stream VIDIOC_SUBSCRIBE_EVENT\n");
 }
 
+static void v4l2_get_encoded_size(const V4L2m2mContext *s, int *width, int *height)
+{
+    const struct v4l2_format *fmt = &s->capture.format;
+
+    if (V4L2_TYPE_IS_MULTIPLANAR(fmt->type)) {
+        *width  = fmt->fmt.pix_mp.width;
+        *height = fmt->fmt.pix_mp.height;
+    } else {
+        *width  = fmt->fmt.pix.width;
+        *height = fmt->fmt.pix.height;
+    }
+    if (!*width)
+        *width = s->avctx->width;
+    if (!*height)
+        *height = s->avctx->height;
+}
+
+static int v4l2_set_slices(V4L2m2mContext *s, int max_bytes)
+{
+    AVCodecContext *avctx = s->avctx;
+    struct v4l2_ext_control controls[2] = {
+        { .id = MPEG_CID(MULTI_SLICE_MODE) },
+    };
+
+    if (max_bytes > 0) {
+        struct v4l2_querymenu menu = {
+            .id    = MPEG_CID(MULTI_SLICE_MODE),
+            .index = MPEG_VIDEO(MULTI_SLICE_MODE_MAX_BYTES),
+        };
+
+        if (avctx->slices > 1) {
+            av_log(avctx, AV_LOG_ERROR, "Set either slices or slice_max_bytes, not both\n");
+            return AVERROR(EINVAL);
+        }
+        if (ioctl(s->fd, VIDIOC_QUERYMENU, &menu) < 0) {
+            int ret = AVERROR(errno);
+
+            if (ret == AVERROR(EINVAL) || ret == AVERROR(ENOTTY)) {
+                av_log(avctx, AV_LOG_ERROR, "Encoder does not support byte-limited slices\n");
+                return AVERROR(ENOSYS);
+            }
+            return ret;
+        }
+        controls[0].value = menu.index;
+        controls[1].id = MPEG_CID(MULTI_SLICE_MAX_BYTES);
+        controls[1].value = max_bytes;
+    } else if (avctx->slices > 1) {
+        int width, height, rows;
+        int row_shift = avctx->codec_id == AV_CODEC_ID_HEVC ? 5 : 4;
+
+        v4l2_get_encoded_size(s, &width, &height);
+        rows = AV_CEIL_RSHIFT(height, row_shift);
+
+        /* V4L2 counts all 16x16 macroblocks in each encoded MB/CTU row. */
+        controls[0].value = MPEG_VIDEO(MULTI_SLICE_MODE_MAX_MB);
+        controls[1].id = MPEG_CID(MULTI_SLICE_MAX_MB);
+        controls[1].value = (1 + (rows - 1) / avctx->slices) *
+                            (1 << (row_shift - 4)) * AV_CEIL_RSHIFT(width, 4);
+    } else {
+        return 0;
+    }
+
+    return v4l2_set_ext_ctrls(s, controls, FF_ARRAY_ELEMS(controls),
+                              "slice limits", 1);
+}
+
 static int v4l2_set_sar(V4L2m2mContext *s)
 {
     AVRational sar = s->avctx->sample_aspect_ratio;
@@ -331,25 +397,33 @@ static int v4l2_set_sar(V4L2m2mContext *s)
           .value = MPEG_VIDEO(H264_VUI_SAR_IDC_EXTENDED) },
         { .id = MPEG_CID(H264_VUI_SAR_ENABLE), .value = 1 },
     };
-    struct v4l2_ext_controls ctrls = {
-        .ctrl_class = V4L2_CTRL_CLASS_MPEG,
-        .count = FF_ARRAY_ELEMS(controls),
-        .controls = controls,
-    };
 
     if (sar.num <= 0 || sar.den <= 0)
         return 0;
-    if (ioctl(s->fd, VIDIOC_QUERYCTRL, &query) < 0) {
-        if (errno == EINVAL)
+    if (s->avctx->codec_id == AV_CODEC_ID_HEVC) {
+        struct v4l2_capability cap;
+
+        /* These H.264 control IDs also configure HEVC on HiSTB. */
+        if (ioctl(s->fd, VIDIOC_QUERYCAP, &cap) < 0)
+            return AVERROR(errno);
+        if (strcmp((const char *)cap.driver, "histb-venc"))
             return 0;
-        return AVERROR(errno);
+    } else {
+        if (ioctl(s->fd, VIDIOC_QUERYCTRL, &query) < 0) {
+            if (errno == EINVAL || errno == ENOTTY)
+                return 0;
+            return AVERROR(errno);
+        }
+        if (query.flags & V4L2_CTRL_FLAG_DISABLED)
+            return 0;
     }
-    av_reduce(&sar.num, &sar.den, sar.num, sar.den, UINT16_MAX);
+    if (!av_reduce(&sar.num, &sar.den, sar.num, sar.den, UINT16_MAX)) {
+        av_log(s->avctx, AV_LOG_ERROR, "Sample aspect ratio does not fit in VUI SAR\n");
+        return AVERROR(ERANGE);
+    }
     controls[0].value = sar.num;
     controls[1].value = sar.den;
-    if (ioctl(s->fd, VIDIOC_S_EXT_CTRLS, &ctrls) < 0)
-        return AVERROR(errno);
-    return 0;
+    return v4l2_set_ext_ctrls(s, controls, FF_ARRAY_ELEMS(controls), "VUI SAR", 1);
 }
 
 #if HAVE_LINUX_HISTB_VENC_H
@@ -388,7 +462,7 @@ static int v4l2_configure_hivxe_roi(V4L2m2mContext *s)
     AVCodecContext *avctx = s->avctx;
     V4L2m2mPriv *priv = s->priv;
     struct histb_venc_roi_region regions[HISTB_VENC_ROI_COUNT] = { 0 };
-    struct v4l2_capability cap = { 0 };
+    struct v4l2_query_ext_ctrl query = { .id = V4L2_CID_HISTB_VENC_ROI_REGIONS };
     struct v4l2_ext_control control = {
         .id = V4L2_CID_HISTB_VENC_ROI_REGIONS,
         .size = sizeof(regions),
@@ -407,16 +481,25 @@ static int v4l2_configure_hivxe_roi(V4L2m2mContext *s)
         av_log(avctx, AV_LOG_ERROR, "Use either roi or roi_regions=x:y:w:h:delta[;...]\n");
         return AVERROR(EINVAL);
     }
-    if (avctx->codec_id != AV_CODEC_ID_H264 ||
-        ioctl(s->fd, VIDIOC_QUERYCAP, &cap) < 0 ||
-        strcmp((const char *)cap.driver, "histb-venc")) {
-        av_log(avctx, AV_LOG_ERROR, "HiVXE ROI requires the HiSTB H.264 encoder\n");
+    if (ioctl(s->fd, VIDIOC_QUERY_EXT_CTRL, &query) < 0) {
+        int ret = AVERROR(errno);
+
+        if (ret == AVERROR(EINVAL) || ret == AVERROR(ENOTTY)) {
+            av_log(avctx, AV_LOG_ERROR, "Encoder does not support HiVXE ROI regions\n");
+            return AVERROR(ENOSYS);
+        }
+        return ret;
+    }
+    if (query.flags & V4L2_CTRL_FLAG_DISABLED) {
+        av_log(avctx, AV_LOG_ERROR, "Encoder does not support HiVXE ROI regions\n");
         return AVERROR(ENOSYS);
     }
     if (priv->roi) {
-        int width = (avctx->width + 15) / 16;
-        int height = (avctx->height + 15) / 16;
+        int width, height;
 
+        v4l2_get_encoded_size(s, &width, &height);
+        width = AV_CEIL_RSHIFT(width, 4);
+        height = AV_CEIL_RSHIFT(height, 4);
         regions[0] = (struct histb_venc_roi_region) {
             .x = width / 4, .y = height / 4,
             .width = FFMAX(width / 2, 1), .height = FFMAX(height / 2, 1),
@@ -464,10 +547,16 @@ static int v4l2_prepare_encoder(V4L2m2mContext *s)
         if (ret < 0)
             return ret;
     }
-    if (avctx->codec_id == AV_CODEC_ID_H264) {
+    if (avctx->codec_id == AV_CODEC_ID_H264 || avctx->codec_id == AV_CODEC_ID_HEVC) {
         ret = v4l2_set_sar(s);
         if (ret < 0)
             return ret;
+        if (priv->intra_refresh > 0) {
+            ret = v4l2_set_ext_ctrl(s, MPEG_CID(INTRA_REFRESH_PERIOD),
+                                   priv->intra_refresh, "intra refresh period", 1);
+            if (ret < 0)
+                return ret;
+        }
     }
 
     /* set ext ctrls */
@@ -508,19 +597,9 @@ static int v4l2_prepare_encoder(V4L2m2mContext *s)
         ret = v4l2_set_h264_codec_controls(s);
         if (ret < 0)
             return ret;
-        if (avctx->slices > 1) {
-            int mb_h = (avctx->height + 15) / 16;
-            int max_mb = (mb_h + avctx->slices - 1) / avctx->slices;
-            if (max_mb < 1)
-                max_mb = 1;
-            v4l2_set_ext_ctrl(s, MPEG_CID(MULTI_SLICE_MODE),
-                              V4L2_MPEG_VIDEO_MULTI_SLICE_MODE_MAX_MB, "slice mode", 1);
-            v4l2_set_ext_ctrl(s, MPEG_CID(MULTI_SLICE_MAX_MB), max_mb, "slice max mb", 1);
-        }
-        if (priv->intra_refresh > 0) {
-            v4l2_set_ext_ctrl(s, MPEG_CID(INTRA_REFRESH_PERIOD), priv->intra_refresh, "intra refresh period", 0);
-            v4l2_set_ext_ctrl(s, MPEG_CID(INTRA_REFRESH_PERIOD_TYPE), 1, "intra refresh type", 0);
-        }
+        ret = v4l2_set_slices(s, priv->slice_max_bytes);
+        if (ret < 0)
+            return ret;
         qmin_cid = MPEG_CID(H264_MIN_QP);
         qmax_cid = MPEG_CID(H264_MAX_QP);
         qmin = 0;
@@ -528,6 +607,9 @@ static int v4l2_prepare_encoder(V4L2m2mContext *s)
         break;
     case AV_CODEC_ID_HEVC:
         ret = v4l2_set_hevc_codec_controls(s);
+        if (ret < 0)
+            return ret;
+        ret = v4l2_set_slices(s, priv->slice_max_bytes);
         if (ret < 0)
             return ret;
 #ifdef V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP
@@ -763,10 +845,15 @@ static av_cold int v4l2_encode_close(AVCodecContext *avctx)
 #define V4L_M2M_CAPTURE_OPTS \
     V4L_M2M_DEFAULT_OPTS,\
     { "num_capture_buffers", "Number of buffers in the capture context", \
-        OFFSET(num_capture_buffers), AV_OPT_TYPE_INT, {.i64 = 4 }, 4, INT_MAX, FLAGS }, \
+        OFFSET(num_capture_buffers), AV_OPT_TYPE_INT, {.i64 = 4 }, 4, INT_MAX, FLAGS }
+
+#define V4L_M2M_H26X_OPTS \
+    V4L_M2M_CAPTURE_OPTS, \
     V4L_M2M_HIVXE_ROI_OPTS \
-    { "intra_refresh", "HiVXE periodic IDR interval in frames (0=disabled)", \
-        OFFSET(intra_refresh), AV_OPT_TYPE_INT, {.i64 = 0 }, 0, 1000, FLAGS }
+    { "intra_refresh", "Request the driver's intra refresh period in frames (0=disabled)", \
+        OFFSET(intra_refresh), AV_OPT_TYPE_INT, {.i64 = 0 }, 0, 1000, FLAGS }, \
+    { "slice_max_bytes", "Maximum bytes per slice (0=disabled)", \
+        OFFSET(slice_max_bytes), AV_OPT_TYPE_INT, {.i64 = 0 }, 0, INT_MAX, FLAGS }
 
 static const AVOption mpeg4_options[] = {
     V4L_M2M_CAPTURE_OPTS,
@@ -775,7 +862,7 @@ static const AVOption mpeg4_options[] = {
 };
 
 static const AVOption h264_options[] = {
-    V4L_M2M_CAPTURE_OPTS,
+    V4L_M2M_H26X_OPTS,
     FF_AVCTX_PROFILE_OPTION("baseline",             NULL, VIDEO, AV_PROFILE_H264_BASELINE)
     FF_AVCTX_PROFILE_OPTION("constrained_baseline", NULL, VIDEO, AV_PROFILE_H264_CONSTRAINED_BASELINE)
     FF_AVCTX_PROFILE_OPTION("main",                 NULL, VIDEO, AV_PROFILE_H264_MAIN)
@@ -795,7 +882,7 @@ static const AVOption h264_options[] = {
 };
 
 static const AVOption hevc_options[] = {
-    V4L_M2M_CAPTURE_OPTS,
+    V4L_M2M_H26X_OPTS,
     FF_AVCTX_PROFILE_OPTION("main",           NULL, VIDEO, AV_PROFILE_HEVC_MAIN)
     FF_AVCTX_PROFILE_OPTION("main10",         NULL, VIDEO, AV_PROFILE_HEVC_MAIN_10)
     FF_AVCTX_PROFILE_OPTION("main_still_picture", NULL, VIDEO, AV_PROFILE_HEVC_MAIN_STILL_PICTURE)
