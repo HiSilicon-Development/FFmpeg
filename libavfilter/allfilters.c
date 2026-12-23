@@ -386,6 +386,7 @@ extern const FFFilter ff_vf_morpho;
 extern const FFFilter ff_vf_mpdecimate;
 extern const FFFilter ff_vf_msad;
 extern const FFFilter ff_vf_mso9385dip;
+extern const FFFilter ff_vf_mso9385ge;
 extern const FFFilter ff_vf_multiply;
 extern const FFFilter ff_vf_negate;
 extern const FFFilter ff_vf_nlmeans;
