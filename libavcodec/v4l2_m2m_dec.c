@@ -45,56 +45,6 @@
 #include "mpeg1_cv200.h"
 #endif
 
-static int v4l2_init_drm_hw_frames(V4L2m2mContext *s, enum AVPixelFormat sw_pix_fmt)
-{
-    AVBufferRef *dev_ref = NULL, *frames_ref;
-    AVHWFramesContext *hwfc;
-    int ret;
-
-    if (s->avctx->hw_device_ctx) {
-        AVHWDeviceContext *dev = (AVHWDeviceContext *)s->avctx->hw_device_ctx->data;
-        if (dev->type == AV_HWDEVICE_TYPE_DRM)
-            dev_ref = av_buffer_ref(s->avctx->hw_device_ctx);
-    }
-    if (!dev_ref) {
-        AVHWDeviceContext *dev;
-        AVDRMDeviceContext *drm_ctx;
-
-        dev_ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_DRM);
-        if (!dev_ref)
-            return AVERROR(ENOMEM);
-        dev = (AVHWDeviceContext *)dev_ref->data;
-        drm_ctx = dev->hwctx;
-        drm_ctx->fd = -1;
-        ret = av_hwdevice_ctx_init(dev_ref);
-        if (ret < 0) {
-            av_buffer_unref(&dev_ref);
-            return ret;
-        }
-    }
-
-    frames_ref = av_hwframe_ctx_alloc(dev_ref);
-    av_buffer_unref(&dev_ref);
-    if (!frames_ref)
-        return AVERROR(ENOMEM);
-
-    hwfc = (AVHWFramesContext *)frames_ref->data;
-    hwfc->format    = AV_PIX_FMT_DRM_PRIME;
-    hwfc->sw_format = sw_pix_fmt;
-    hwfc->width     = s->capture.width;
-    hwfc->height    = s->capture.height;
-
-    ret = av_hwframe_ctx_init(frames_ref);
-    if (ret < 0) {
-        av_buffer_unref(&frames_ref);
-        return ret;
-    }
-
-    av_buffer_unref(&s->avctx->hw_frames_ctx);
-    s->avctx->hw_frames_ctx = frames_ref;
-    return 0;
-}
-
 static int v4l2_try_start(AVCodecContext *avctx)
 {
     V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
@@ -305,7 +255,8 @@ alloc_capture:
 #endif
     /* 4. init the capture context now that we have the capture format */
     if (avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME) {
-        ret = v4l2_init_drm_hw_frames(s, capture->av_pix_fmt);
+        ff_v4l2_context_select_drm_tiled_format(capture);
+        ret = ff_v4l2_m2m_init_drm_hw_frames(s, capture->av_pix_fmt);
         if (ret < 0)
             return ret;
     }

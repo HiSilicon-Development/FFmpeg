@@ -22,6 +22,8 @@
  */
 
 #include <linux/videodev2.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -874,6 +876,59 @@ void ff_v4l2_context_release(V4L2Context* ctx)
         av_log(logger(ctx), AV_LOG_WARNING, "V4L2 failed to unmap the %s buffers\n", ctx->name);
 
     av_freep(&ctx->buffers);
+}
+
+void ff_v4l2_context_select_drm_tiled_format(V4L2Context *ctx)
+{
+    V4L2m2mContext *s = ctx_to_m2mctx(ctx);
+    const char *lin_env = getenv("MSO9385_V4L2M2M_LINEAR");
+    const char *nv12_env = getenv("HISTB_V4L2M2M_NV12");
+    struct v4l2_fmtdesc fdesc = { .type = ctx->type };
+    uint32_t chosen = 0;
+
+    if (!s->avctx || s->avctx->pix_fmt != AV_PIX_FMT_DRM_PRIME)
+        return;
+    if ((lin_env && *lin_env && strcmp(lin_env, "0") != 0) ||
+        (nv12_env && *nv12_env && strcmp(nv12_env, "0") != 0))
+        return;
+
+    for (; ioctl(s->fd, VIDIOC_ENUM_FMT, &fdesc) == 0; fdesc.index++) {
+        if (fdesc.pixelformat == v4l2_fourcc('P', 'T', '1', '6') ||
+            fdesc.pixelformat == v4l2_fourcc('N', 'T', '1', '6') ||
+            fdesc.pixelformat == v4l2_fourcc('N', 'T', '3', '2')) {
+            chosen = fdesc.pixelformat;
+            break;
+        }
+    }
+    if (!chosen)
+        return;
+
+    {
+        struct v4l2_format fmt = ctx->format;
+        int mp = V4L2_TYPE_IS_MULTIPLANAR(ctx->type);
+
+        fmt.type = ctx->type;
+        if (mp) {
+            fmt.fmt.pix_mp.pixelformat = chosen;
+            fmt.fmt.pix_mp.plane_fmt[0].bytesperline = 0;
+            fmt.fmt.pix_mp.plane_fmt[0].sizeimage = 0;
+        } else {
+            fmt.fmt.pix.pixelformat = chosen;
+            fmt.fmt.pix.bytesperline = 0;
+            fmt.fmt.pix.sizeimage = 0;
+        }
+
+        if (ioctl(s->fd, VIDIOC_S_FMT, &fmt) == 0) {
+            uint32_t actual = mp ? fmt.fmt.pix_mp.pixelformat : fmt.fmt.pix.pixelformat;
+            enum AVPixelFormat sw_fmt = ff_v4l2_format_v4l2_to_avfmt(actual, AV_CODEC_ID_RAWVIDEO);
+
+            ctx->format = fmt;
+            if (sw_fmt != AV_PIX_FMT_NONE) {
+                ctx->av_pix_fmt = sw_fmt;
+                s->avctx->sw_pix_fmt = sw_fmt;
+            }
+        }
+    }
 }
 
 int ff_v4l2_context_init(V4L2Context* ctx)

@@ -136,6 +136,11 @@ int ff_v4l2_context_set_format(V4L2Context* ctx);
 int ff_v4l2_context_get_format(V4L2Context* ctx, int probe);
 
 /**
+ * Selects a driver-native tiled CAPTURE format when exporting DRM_PRIME frames.
+ */
+void ff_v4l2_context_select_drm_tiled_format(V4L2Context* ctx);
+
+/**
  * Releases a V4L2Context.
  *
  * @param[in] ctx A pointer to a V4L2Context.

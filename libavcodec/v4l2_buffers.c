@@ -661,6 +661,7 @@ static int v4l2_buffer_buf_to_swframe(AVFrame *frame, V4L2Buffer *avbuf)
     switch (avbuf->context->av_pix_fmt) {
     case AV_PIX_FMT_NV12:
     case AV_PIX_FMT_NV21:
+    case AV_PIX_FMT_NV16:
     case AV_PIX_FMT_P010LE:
         if (avbuf->num_planes > 1)
             break;
@@ -1133,11 +1134,19 @@ int ff_v4l2_buffer_avframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
 static uint32_t v4l2_avfmt_to_drm_fourcc(enum AVPixelFormat pix_fmt)
 {
     switch (pix_fmt) {
-    case AV_PIX_FMT_NV12:    return MKTAG('N', 'V', '1', '2');
-    case AV_PIX_FMT_NV21:    return MKTAG('N', 'V', '2', '1');
-    case AV_PIX_FMT_YUV420P: return MKTAG('Y', 'U', '1', '2');
-    case AV_PIX_FMT_P010LE:  return MKTAG('P', '0', '1', '0');
-    default:                 return 0;
+    case AV_PIX_FMT_NV12:     return MKTAG('N', 'V', '1', '2');
+    case AV_PIX_FMT_NV21:     return MKTAG('N', 'V', '2', '1');
+    case AV_PIX_FMT_NV16:     return MKTAG('N', 'V', '1', '6');
+    case AV_PIX_FMT_YUV420P:  return MKTAG('Y', 'U', '1', '2');
+    case AV_PIX_FMT_P010LE:   return MKTAG('P', '0', '1', '0');
+    case AV_PIX_FMT_YUYV422:  return MKTAG('Y', 'U', 'Y', 'V');
+    case AV_PIX_FMT_GRAY8:    return MKTAG('R', '8', ' ', ' ');
+    case AV_PIX_FMT_BGRA:     return MKTAG('A', 'R', '2', '4');
+    case AV_PIX_FMT_RGBA:     return MKTAG('A', 'B', '2', '4');
+    case AV_PIX_FMT_RGB565LE: return MKTAG('R', 'G', '1', '6');
+    case AV_PIX_FMT_RGB24:    return MKTAG('B', 'G', '2', '4');
+    case AV_PIX_FMT_BGR24:    return MKTAG('R', 'G', '2', '4');
+    default:                  return 0;
     }
 }
 
@@ -1184,12 +1193,21 @@ static int v4l2_buffer_buf_to_drmframe(AVFrame *frame, V4L2Buffer *avbuf)
 {
     V4L2Context *ctx = avbuf->context;
     const int is_mplane = V4L2_TYPE_IS_MULTIPLANAR(ctx->type);
+    const uint32_t v4l2_pixfmt = is_mplane ? ctx->format.fmt.pix_mp.pixelformat
+                                           : ctx->format.fmt.pix.pixelformat;
     const uint32_t drm_fourcc = v4l2_avfmt_to_drm_fourcc(ctx->av_pix_fmt);
     const unsigned int pix_h = is_mplane ? ctx->format.fmt.pix_mp.height
                                          : ctx->format.fmt.pix.height;
+    uint64_t drm_mod = 0;
     AVDRMFrameDescriptor *desc;
     AVDRMLayerDescriptor *layer;
     int i, ret;
+
+    if (v4l2_pixfmt == v4l2_fourcc('N', 'T', '3', '2'))
+        drm_mod = ((uint64_t)0x0d << 56) | 1ULL; /* DRM_FORMAT_MOD_MSTAR_16X32 */
+    else if (v4l2_pixfmt == v4l2_fourcc('N', 'T', '1', '6') ||
+             v4l2_pixfmt == v4l2_fourcc('P', 'T', '1', '6'))
+        drm_mod = ((uint64_t)0x0d << 56) | 2ULL; /* DRM_FORMAT_MOD_MSTAR_32X16 */
 
     if (!drm_fourcc || avbuf->num_planes <= 0 ||
         avbuf->num_planes > AV_DRM_MAX_PLANES)
@@ -1208,7 +1226,7 @@ static int v4l2_buffer_buf_to_drmframe(AVFrame *frame, V4L2Buffer *avbuf)
         }
         desc->objects[i].fd = ret;
         desc->objects[i].size = avbuf->plane_info[i].length;
-        desc->objects[i].format_modifier = 0;
+        desc->objects[i].format_modifier = drm_mod;
     }
 
     desc->nb_layers = 1;
@@ -1218,17 +1236,33 @@ static int v4l2_buffer_buf_to_drmframe(AVFrame *frame, V4L2Buffer *avbuf)
     switch (ctx->av_pix_fmt) {
     case AV_PIX_FMT_NV12:
     case AV_PIX_FMT_NV21:
+    case AV_PIX_FMT_NV16:
     case AV_PIX_FMT_P010LE:
         layer->nb_planes = 2;
         if (avbuf->num_planes == 1) {
             ptrdiff_t base_off = is_mplane ? avbuf->planes[0].data_offset : 0;
             ptrdiff_t stride = avbuf->plane_info[0].bytesperline;
+            ptrdiff_t uv_off;
+
+            if (v4l2_pixfmt == v4l2_fourcc('N', 'T', '3', '2')) {
+                uv_off = base_off + stride * (ptrdiff_t)FFALIGN(pix_h, 32);
+            } else if (v4l2_pixfmt == v4l2_fourcc('N', 'T', '1', '6')) {
+                uv_off = base_off + stride * (ptrdiff_t)FFALIGN(pix_h, 16);
+            } else if (v4l2_pixfmt == v4l2_fourcc('P', 'T', '1', '6')) {
+                ptrdiff_t ms = stride >> 1;
+                ptrdiff_t y_msb_sz = FFALIGN(ms * (ptrdiff_t)FFALIGN(pix_h, 16), 256);
+                ptrdiff_t y_lsb_sz = (ptrdiff_t)FFALIGN(ms, 128) * FFALIGN(pix_h, 64) / 4;
+
+                uv_off = base_off + y_msb_sz + y_lsb_sz;
+            } else {
+                uv_off = base_off + stride * (ptrdiff_t)pix_h;
+            }
 
             layer->planes[0].object_index = 0;
             layer->planes[0].offset = base_off;
             layer->planes[0].pitch = stride;
             layer->planes[1].object_index = 0;
-            layer->planes[1].offset = base_off + stride * (ptrdiff_t)pix_h;
+            layer->planes[1].offset = uv_off;
             layer->planes[1].pitch = stride;
         } else if (avbuf->num_planes >= 2) {
             layer->planes[0].object_index = 0;
@@ -1268,6 +1302,18 @@ static int v4l2_buffer_buf_to_drmframe(AVFrame *frame, V4L2Buffer *avbuf)
             av_free(desc);
             return AVERROR(EINVAL);
         }
+        break;
+    case AV_PIX_FMT_YUYV422:
+    case AV_PIX_FMT_GRAY8:
+    case AV_PIX_FMT_BGRA:
+    case AV_PIX_FMT_RGBA:
+    case AV_PIX_FMT_RGB565LE:
+    case AV_PIX_FMT_RGB24:
+    case AV_PIX_FMT_BGR24:
+        layer->nb_planes = 1;
+        layer->planes[0].object_index = 0;
+        layer->planes[0].offset = is_mplane ? avbuf->planes[0].data_offset : 0;
+        layer->planes[0].pitch = avbuf->plane_info[0].bytesperline;
         break;
     default:
         av_free(desc);

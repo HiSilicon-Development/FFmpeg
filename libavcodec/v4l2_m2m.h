@@ -92,6 +92,7 @@ typedef struct V4L2m2mPriv {
     int roi;
     char *roi_regions;
     int intra_refresh;
+    int slice_max_bytes;
     int coder;
 } V4L2m2mPriv;
 
@@ -145,5 +146,7 @@ int ff_v4l2_m2m_codec_reinit(V4L2m2mContext *ctx);
  * @returns 0 in case of success, negative number otherwise
  */
 int ff_v4l2_m2m_codec_full_reinit(V4L2m2mContext *ctx);
+
+int ff_v4l2_m2m_init_drm_hw_frames(V4L2m2mContext *s, enum AVPixelFormat sw_pix_fmt);
 
 #endif /* AVCODEC_V4L2_M2M_H */
