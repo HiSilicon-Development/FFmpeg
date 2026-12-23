@@ -31,8 +31,10 @@
 #include "codec_internal.h"
 #include "libavcodec/decode.h"
 #include "encode.h"
+#include "hwconfig.h"
 
 #include "v4l2_context.h"
+#include "v4l2_buffers.h"
 #include "v4l2_m2m.h"
 #include "v4l2_fmt.h"
 
@@ -44,6 +46,8 @@
 typedef struct V4L2JpegDecContext {
     V4L2m2mPriv v4l2;
     int picture_pending;
+    enum AVPixelFormat output_format;
+    int downscale;
 } V4L2JpegDecContext;
 
 /******************************************************************************
@@ -351,18 +355,34 @@ static int v4l2_try_start(AVCodecContext *avctx)
     }
 
     /* 2.1 update the AVCodecContext */
-    avctx->pix_fmt = ff_v4l2_format_v4l2_to_avfmt(
-        V4L2_TYPE_IS_MULTIPLANAR(capture->type) ?
-        capture->format.fmt.pix_mp.pixelformat :
-        capture->format.fmt.pix.pixelformat, AV_CODEC_ID_RAWVIDEO);
-    if (avctx->pix_fmt == AV_PIX_FMT_NONE)
-        return AVERROR(EINVAL);
-    capture->av_pix_fmt = avctx->pix_fmt;
+    {
+        uint32_t v4l2_pixfmt = V4L2_TYPE_IS_MULTIPLANAR(capture->type) ?
+                               capture->format.fmt.pix_mp.pixelformat :
+                               capture->format.fmt.pix.pixelformat;
+        enum AVPixelFormat sw_pix_fmt =
+            ff_v4l2_format_v4l2_to_avfmt(v4l2_pixfmt, AV_CODEC_ID_RAWVIDEO);
+        enum AVPixelFormat pix_fmts[3];
+        int n = 0;
+
+        if (sw_pix_fmt == AV_PIX_FMT_NONE)
+            return AVERROR(EINVAL);
+        capture->av_pix_fmt = sw_pix_fmt;
+        avctx->sw_pix_fmt = sw_pix_fmt;
+        if (ff_v4l2_buffer_can_export_drm(sw_pix_fmt))
+            pix_fmts[n++] = AV_PIX_FMT_DRM_PRIME;
+        pix_fmts[n++] = sw_pix_fmt;
+        pix_fmts[n]   = AV_PIX_FMT_NONE;
+
+        ret = ff_get_format(avctx, pix_fmts);
+        if (ret < 0)
+            return ret;
+        avctx->pix_fmt = ret;
+    }
 
     /* 3. set the crop parameters */
     selection.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    selection.r.height = avctx->coded_height;
-    selection.r.width = avctx->coded_width;
+    selection.r.height = capture->height ? capture->height : avctx->coded_height;
+    selection.r.width = capture->width ? capture->width : avctx->coded_width;
     ret = ioctl(s->fd, VIDIOC_S_SELECTION, &selection);
     if (!ret) {
         ret = ioctl(s->fd, VIDIOC_G_SELECTION, &selection);
@@ -377,6 +397,12 @@ static int v4l2_try_start(AVCodecContext *avctx)
     }
 
     /* 4. init the capture context now that we have the capture format */
+    if (avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME) {
+        ret = ff_v4l2_m2m_init_drm_hw_frames(s, capture->av_pix_fmt);
+        if (ret < 0)
+            return ret;
+    }
+
     if (!capture->buffers) {
         ret = ff_v4l2_context_init(capture);
         if (ret) {
@@ -467,8 +493,18 @@ static av_cold int v4l2_decode_init(AVCodecContext *avctx)
 {
     V4L2Context *capture, *output;
     V4L2m2mContext *s;
-    V4L2m2mPriv *priv = avctx->priv_data;
+    V4L2JpegDecContext *dec = avctx->priv_data;
+    V4L2m2mPriv *priv = &dec->v4l2;
+    int width, height;
     int ret;
+
+    if (dec->downscale != 1 && dec->downscale != 2 &&
+        dec->downscale != 4 && dec->downscale != 8) {
+        av_log(avctx, AV_LOG_ERROR,
+               "Invalid JPEG downscale factor %d (must be 1, 2, 4, or 8)\n",
+               dec->downscale);
+        return AVERROR(EINVAL);
+    }
 
     ret = ff_v4l2_m2m_create_context(priv, &s);
     if (ret < 0)
@@ -477,28 +513,56 @@ static av_cold int v4l2_decode_init(AVCodecContext *avctx)
     capture = &s->capture;
     output = &s->output;
 
+    width  = avctx->coded_width  ? avctx->coded_width  : avctx->width;
+    height = avctx->coded_height ? avctx->coded_height : avctx->height;
+
     /* if these dimensions are invalid (ie, 0 or too small) an event will be raised
      * by the v4l2 driver; this event will trigger a full pipeline reconfig and
      * the proper values will be retrieved from the kernel driver.
      */
-    output->height = capture->height = avctx->coded_height;
-    output->width = capture->width = avctx->coded_width;
+    output->width  = width;
+    output->height = height;
+    if (dec->downscale > 1 && width > 0 && height > 0) {
+        capture->width  = (width  + dec->downscale - 1) / dec->downscale;
+        capture->height = (height + dec->downscale - 1) / dec->downscale;
+    } else {
+        capture->width  = width;
+        capture->height = height;
+    }
 
     output->av_codec_id = avctx->codec_id;
     output->av_pix_fmt  = AV_PIX_FMT_NONE;
 
     capture->av_codec_id = AV_CODEC_ID_RAWVIDEO;
     /* The parser's planar JPEG format describes the compressed sampling,
-     * not the hardware's raw memory layout. Preserve gray; negotiate a
-     * supported semiplanar layout for color pictures. JPGD emits NV21. */
-    capture->av_pix_fmt = avctx->pix_fmt == AV_PIX_FMT_GRAY8 ?
-                          AV_PIX_FMT_GRAY8 : AV_PIX_FMT_NV21;
+     * not the hardware's raw memory layout. Preserve gray; honor explicit
+     * output_format if requested; otherwise negotiate NV21 (or YUYV422 on
+     * mso9385-njpd via v4l2_prepare_contexts). */
+    if (dec->output_format != AV_PIX_FMT_NONE)
+        capture->av_pix_fmt = dec->output_format;
+    else
+        capture->av_pix_fmt = avctx->pix_fmt == AV_PIX_FMT_GRAY8 ?
+                              AV_PIX_FMT_GRAY8 : AV_PIX_FMT_NV21;
 
     s->avctx = avctx;
     ret = ff_v4l2_m2m_codec_init(priv);
     if (ret) {
         av_log(avctx, AV_LOG_ERROR, "can't configure decoder\n");
         return ret;
+    }
+
+    if (dec->output_format != AV_PIX_FMT_NONE &&
+        capture->av_pix_fmt != dec->output_format) {
+        av_log(avctx, AV_LOG_WARNING,
+               "Requested JPEG capture format %s unavailable; driver selected %s\n",
+               av_get_pix_fmt_name(dec->output_format) ?: "unknown",
+               av_get_pix_fmt_name(capture->av_pix_fmt) ?: "unknown");
+    }
+
+    if (dec->downscale > 1 && capture->width > 0 && capture->height > 0) {
+        ret = ff_set_dimensions(avctx, capture->width, capture->height);
+        if (ret < 0)
+            return ret;
     }
 
     return v4l2_prepare_decoder(s);
@@ -511,12 +575,26 @@ static av_cold int v4l2_decode_close(AVCodecContext *avctx)
 
 #undef FLAGS
 #define FLAGS AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM
+#define DEC_OFFSET(x) offsetof(V4L2JpegDecContext, x)
 
 static const AVOption mjpeg_dec_options[] = {
     V4L_M2M_DEFAULT_OPTS,
     { "num_capture_buffers", "Number of buffers in the capture context",
         OFFSET(num_capture_buffers), AV_OPT_TYPE_INT, {.i64 = 20}, 2, INT_MAX, FLAGS },
+    { "output_format", "Requested capture pixel format (e.g. nv21, gray, bgra, rgba, rgb565le, rgb24, bgr24, yuyv422)",
+        DEC_OFFSET(output_format), AV_OPT_TYPE_PIXEL_FMT, {.i64 = AV_PIX_FMT_NONE}, AV_PIX_FMT_NONE, INT_MAX, FLAGS },
+    { "pix_fmt", "Alias for output_format",
+        DEC_OFFSET(output_format), AV_OPT_TYPE_PIXEL_FMT, {.i64 = AV_PIX_FMT_NONE}, AV_PIX_FMT_NONE, INT_MAX, FLAGS },
+    { "downscale", "Hardware JPEG output downscale factor (1, 2, 4, or 8)",
+        DEC_OFFSET(downscale), AV_OPT_TYPE_INT, {.i64 = 1}, 1, 8, FLAGS },
+    { "scale", "Alias for downscale (1, 2, 4, or 8)",
+        DEC_OFFSET(downscale), AV_OPT_TYPE_INT, {.i64 = 1}, 1, 8, FLAGS },
     { NULL},
+};
+
+static const AVCodecHWConfigInternal *const v4l2_m2m_jpeg_dec_hw_configs[] = {
+    HW_CONFIG_INTERNAL(DRM_PRIME),
+    NULL
 };
 
 #define M2MDEC_CLASS(NAME, OPTIONS_NAME) \
@@ -540,6 +618,7 @@ static const AVOption mjpeg_dec_options[] = {
         FF_CODEC_RECEIVE_FRAME_CB(v4l2_receive_frame), \
         .close          = v4l2_decode_close, \
         .bsfs           = bsf_name, \
+        .hw_configs     = v4l2_m2m_jpeg_dec_hw_configs, \
         .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING, \
         .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | \
                           FF_CODEC_CAP_INIT_CLEANUP, \
@@ -548,5 +627,6 @@ static const AVOption mjpeg_dec_options[] = {
 
 M2MDEC(mjpeg, "MJPEG", mjpeg_dec_options, AV_CODEC_ID_MJPEG, NULL);
 
+#undef DEC_OFFSET
 #undef OFFSET
 #undef FLAGS
